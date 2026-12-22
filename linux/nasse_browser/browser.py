@@ -406,8 +406,7 @@ class BrowserWindow(QMainWindow):
             color, text = "#d97706", f"{host} · VPN: {c.vpn.state_text()}"
         elif c.state == CONNECTED:
             color, text = "#16a34a", f"{host} · {c.latency_ms} ms" if c.latency_ms is not None else f"{host} · connected"
-            if self.tm.transferring_data:
-                text += f" · ↓ {fmt_speed_fixed(self.tm.download_speed)}  ↑ {fmt_speed_fixed(self.tm.upload_speed)}"
+            text += f" · ↓ {fmt_speed_fixed(self.tm.download_speed)}  ↑ {fmt_speed_fixed(self.tm.upload_speed)}"
         elif c.state == CONNECTING:
             color, text = "#eab308", f"Connecting to {host}…"
         elif c.state == FAILED:

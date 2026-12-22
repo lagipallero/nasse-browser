@@ -208,9 +208,8 @@ struct ConnectionStatusPill: View {
         .popover(isPresented: $showDetails, arrowEdge: .bottom) { details }
     }
 
-    /// " · ↓ 4,20 MB/s ↑ 1,10 MB/s" while anything is downloading or uploading.
+    /// " · ↓ 4,20 MB/s ↑ 1,10 MB/s": always shown while connected (0,00 B/s when idle).
     private var speeds: String {
-        guard transfers.transferringData else { return "" }
         return " · ↓ \(Fmt.speedFixed(transfers.downloadSpeed))  ↑ \(Fmt.speedFixed(transfers.uploadSpeed))"
     }
 
@@ -235,7 +234,7 @@ struct ConnectionStatusPill: View {
         switch app.connection {
         case .connected:
             if let ms = app.latencyMs { return "\(host) · \(ms) ms" + speeds }
-            return "\(host) · connected"
+            return "\(host) · connected" + speeds
         case .connecting: return "Connecting to \(host)…"
         case .failed: return "\(host) · not connected"
         case .notConfigured: return "No server"
