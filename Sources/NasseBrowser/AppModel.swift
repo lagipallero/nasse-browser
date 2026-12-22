@@ -378,6 +378,15 @@ final class AppModel: ObservableObject {
                 self.lastHealthCheck = Date()
                 if !ok {
                     NotificationCenter.default.post(name: .nasseServerUnreachable, object: nil)
+                    // Maybe the NAS is only reachable through the VPN (e.g. another VPN client went away).
+                    let port = Int(self.settings.port) ?? (self.settings.scheme == "https" ? 443 : 80)
+                    if await VPNManager.shared.autoConnect(host: self.settings.host, port: port) {
+                        if let ms = await self.probeServer() {
+                            self.serverReachable = true
+                            self.latencyMs = ms
+                            AppLog.shared.add(.info, .app, "Server is reachable again through the VPN (\(ms) ms)")
+                        }
+                    }
                 }
             }
         }

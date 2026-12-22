@@ -107,6 +107,31 @@ final class VPNManager: ObservableObject {
         helperStatus = r.status == 0 ? r.out.trimmingCharacters(in: .whitespacesAndNewlines) : nil
     }
 
+    /// The helper version this app expects ("vpn-helper 2"); older ones still work but
+    /// report less when openvpn fails to start.
+    static let currentHelperVersion = "2"
+    var helperOutdated: Bool {
+        guard let s = helperStatus, helperInstalled else { return false }
+        return !s.hasPrefix("nasse-browser vpn-helper \(Self.currentHelperVersion);")
+    }
+
+    private var lastAutoConnect = Date.distantPast
+
+    /// The NAS stopped answering: if the VPN is on but not up, try bringing it up
+    /// (at most every 30 seconds). Returns true if the VPN came up.
+    func autoConnect(host: String, port: Int) async -> Bool {
+        guard enabled, !isUp, Date().timeIntervalSince(lastAutoConnect) > 30 else { return false }
+        if case .connecting = state { return false }
+        lastAutoConnect = Date()
+        AppLog.shared.add(.info, .vpn, "The NAS isn't answering: connecting the VPN")
+        do {
+            try await ensureConnected(host: host, port: port) { _ in }
+            return isUp
+        } catch {
+            return false
+        }
+    }
+
     static func homebrewOpenVPN() -> String? {
         ["/opt/homebrew/sbin/openvpn", "/usr/local/sbin/openvpn", "/opt/homebrew/opt/openvpn/sbin/openvpn",
          "/usr/local/opt/openvpn/sbin/openvpn"].first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -170,14 +195,22 @@ final class VPNManager: ObservableObject {
         if let c = ManagementClient(path: Self.socketPath) {
             attach(c)
         } else {
-            let config = try String(contentsOf: Self.configURL, encoding: .utf8)
-            let r = await Self.runSudo(["connect"], stdin: config)
+            // Configs imported before an option was known to be outdated get fixed here too.
+            let modern = OpenVPNConfig.modernize(try String(contentsOf: Self.configURL, encoding: .utf8))
+            if !modern.changes.isEmpty {
+                try? Data(modern.text.utf8).write(to: Self.configURL, options: .atomic)
+                AppLog.shared.add(.info, .vpn, "Updated the VPN config: \(modern.changes.joined(separator: "; "))")
+            }
+            let r = await Self.runSudo(["connect"], stdin: modern.text)
             guard r.status == 0 else {
                 if r.err.contains("password is required") || r.err.contains("not allowed") || r.status == 1 && !helperInstalledQuick() {
                     helperInstalled = false
                     throw VPNError("The VPN helper isn't set up. Use “Set Up VPN Helper…” in Settings → VPN (one time, needs your password).")
                 }
-                throw VPNError(Self.cleanHelperError(r.err))
+                let message = Self.cleanHelperError(r.err)
+                AppLog.shared.add(.error, .vpn, "Couldn't start the VPN: \(message)")
+                state = .failed(message)
+                throw VPNError(message)
             }
             startedByUs = true
             guard let c = ManagementClient(path: Self.socketPath) else {
@@ -200,6 +233,7 @@ final class VPNManager: ObservableObject {
             let message = (error as? VPNError)?.message ?? error.localizedDescription
             disconnect()
             state = .failed(message)
+            AppLog.shared.add(.error, .vpn, "VPN connection failed: \(message)")
             throw VPNError(message)
         }
         onStep("VPN connected")

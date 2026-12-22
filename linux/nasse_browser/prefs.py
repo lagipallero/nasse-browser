@@ -279,7 +279,11 @@ class SettingsDialog(QDialog):
         remotes = st.get("vpn_remotes")
         self.vpn_remotes.setText(f"Server: {remotes}" if remotes else "")
         self.vpn_login_box.setVisible(st.get("vpn_needs_login") or st.get("vpn_needs_key_password"))
-        if vpn.helper_installed:
+        if vpn.helper_outdated:
+            self.vpn_helper_label.setText("Set up, but an older version: update it to see openvpn's own error messages")
+            self.vpn_helper_label.setStyleSheet("color: #d97706;")
+            self.vpn_helper_button.setText("Update VPN Helper…")
+        elif vpn.helper_installed:
             self.vpn_helper_label.setText("✔ Set up · " + vpn.helper_status.split("; ")[-1])
             self.vpn_helper_label.setStyleSheet("color: #16a34a;")
             self.vpn_helper_button.setText("Remove Helper…")
@@ -320,7 +324,10 @@ class SettingsDialog(QDialog):
             done()
             QMessageBox.warning(self, "VPN helper", str(e))
 
-        (vpn.uninstall_helper if vpn.helper_installed else vpn.install_helper)(done, failed)
+        if vpn.helper_installed and not vpn.helper_outdated:
+            vpn.uninstall_helper(done, failed)
+        else:
+            vpn.install_helper(done, failed)     # set up, or update an older helper
 
     def _vpn_connect_clicked(self) -> None:
         vpn, server = self.conn.vpn, self.conn.server

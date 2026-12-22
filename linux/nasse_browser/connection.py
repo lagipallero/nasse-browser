@@ -252,7 +252,17 @@ class Connection(QObject):
             if not ok:
                 self.server_unreachable.emit()
 
-        run_async(self.probe, done, lambda e: done(None))
+        def probe_and_maybe_vpn():
+            ms = self.probe()
+            if ms is None:
+                # Maybe the NAS is only reachable through the VPN (e.g. another VPN client went away).
+                server = self.server
+                port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
+                if self.vpn.auto_connect_blocking(server.host, port):
+                    ms = self.probe()
+            return ms
+
+        run_async(probe_and_maybe_vpn, done, lambda e: done(None))
 
     # ------------------------------------------------------------------ streaming
 

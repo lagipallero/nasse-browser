@@ -166,6 +166,43 @@ public enum OpenVPNConfig {
         return Info(needsCredentials: needsCredentials, remotes: remotes)
     }
 
+    // MARK: Outdated options
+
+    /// Options openvpn 2.5+ removed (it refuses to start on them) that old exported client configs
+    /// still contain, e.g. Synology VPN Server's "client-cert-not-required". All are harmless or
+    /// server-side in a client config.
+    public static let obsolete: Set<String> = [
+        "client-cert-not-required", "ncp-disable", "key-method", "max-routes", "no-iv", "no-replay",
+    ]
+
+    /// Drops/updates outdated options. Returns the new text and a description of each change.
+    public static func modernize(_ text: String) -> (text: String, changes: [String]) {
+        var out: [String] = []
+        var changes: [String] = []
+        var dataBlock: String?
+        for raw in text.components(separatedBy: .newlines) {
+            if let tag = blockTag(raw) {
+                if let open = dataBlock {
+                    if tag.closing && tag.name == open { dataBlock = nil }
+                } else if !tag.closing && tag.name != "connection" {
+                    dataBlock = tag.name
+                }
+                out.append(raw)
+                continue
+            }
+            guard dataBlock == nil, let line = parse(raw) else { out.append(raw); continue }
+            if obsolete.contains(line.directive) {
+                changes.append("\(raw.trimmingCharacters(in: .whitespaces)) (no longer supported by openvpn)")
+            } else if line.directive == "ns-cert-type", line.args.first?.lowercased() == "server" {
+                out.append("remote-cert-tls server")
+                changes.append("ns-cert-type server → remote-cert-tls server")
+            } else {
+                out.append(raw)
+            }
+        }
+        return (out.joined(separator: "\n"), changes)
+    }
+
     // MARK: Preparing (app side)
 
     /// Embeds the files a config refers to (read from `baseDirectory`, as the user), removes
@@ -243,7 +280,9 @@ public enum OpenVPNConfig {
             }
             out.append(raw)
         }
-        let text = out.joined(separator: "\n") + "\n"
+        let modern = modernize(out.joined(separator: "\n") + "\n")
+        removed += modern.changes
+        let text = modern.text
         let info = try validate(text)
         return Prepared(text: text, needsCredentials: info.needsCredentials, needsKeyPassword: needsKeyPassword,
                         removed: removed, remotes: info.remotes)

@@ -24,7 +24,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 
-HELPER_VERSION = "1"
+HELPER_VERSION = "2"
 
 # Run code or write/read files as root: never allowed.
 FORBIDDEN = {
@@ -46,6 +46,9 @@ FILE_OPTIONS = {
     "crl-verify", "secret", "http-proxy-user-pass", "peer-fingerprint",
 }
 INLINE_BLOCKS = FILE_OPTIONS | {"auth-user-pass", "connection"}
+# Removed in openvpn 2.5+ (it refuses to start on them) but still found in old exported client
+# configs, e.g. Synology VPN Server's "client-cert-not-required". Harmless/server-side for a client.
+OBSOLETE = {"client-cert-not-required", "ncp-disable", "key-method", "max-routes", "no-iv", "no-replay"}
 
 
 class ConfigError(Exception):
@@ -144,6 +147,32 @@ def validate(text: str):
     return needs_credentials, remotes
 
 
+def modernize(text: str):
+    """Drops/updates outdated options. Returns (new text, list of changes)."""
+    out, changes = [], []
+    data_block = None
+    for raw in text.splitlines():
+        tag = _block_tag(raw)
+        if tag:
+            name, closing = tag
+            if data_block:
+                if closing and name == data_block:
+                    data_block = None
+            elif not closing and name != "connection":
+                data_block = name
+            out.append(raw)
+            continue
+        parsed = None if data_block else _parse(raw)
+        if parsed and parsed[0] in OBSOLETE:
+            changes.append(f"{raw.strip()} (no longer supported by openvpn)")
+        elif parsed and parsed[0] == "ns-cert-type" and parsed[1][:1] and parsed[1][0].lower() == "server":
+            out.append("remote-cert-tls server")
+            changes.append("ns-cert-type server → remote-cert-tls server")
+        else:
+            out.append(raw)
+    return "\n".join(out) + "\n", changes
+
+
 def prepare(text: str, base_dir: str) -> Prepared:
     """App side: embeds referenced files (read as the user), drops scripts/logging, and turns
     `auth-user-pass <file>` into a prompt the app answers."""
@@ -203,7 +232,8 @@ def prepare(text: str, base_dir: str) -> Prepared:
                 out.append(f"key-direction {args[1]}")
             continue
         out.append(raw)
-    prepared_text = "\n".join(out) + "\n"
+    prepared_text, changes = modernize("\n".join(out) + "\n")
+    removed += changes
     needs_credentials, remotes = validate(prepared_text)
     return Prepared(prepared_text, needs_credentials, needs_key_password, removed, remotes)
 
@@ -238,6 +268,10 @@ def _openvpn() -> str:
 def _paths(uid: int):
     return (f"{RUN_DIR}/vpn-{uid}.sock", f"{RUN_DIR}/vpn-{uid}.pid", f"{RUN_DIR}/vpn-{uid}.log",
             f"{CONFIG_DIR}/vpn-{uid}.ovpn")
+
+
+def _start_path(uid: int) -> str:
+    return f"{RUN_DIR}/vpn-{uid}.start"   # openvpn's output before its log opens (option errors)
 
 
 def _running_pid(pid_path: str, openvpn: str):
@@ -313,6 +347,12 @@ def main() -> None:
         # Mode 0777 socket: anyone can reach it, and --management-client-user then admits only
         # this user (openvpn checks the peer's uid).
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+        start_path = _start_path(uid)
+        try:
+            os.unlink(start_path)
+        except OSError:
+            pass
+        start_out = os.open(start_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
         r = subprocess.run(
             [openvpn, "--config", config_path, "--script-security", "1",
              "--management", sock, "unix", "--management-client-user", user,
@@ -320,16 +360,22 @@ def main() -> None:
              "--auth-retry", "none", "--daemon", "nasse-browser-vpn", "--writepid", pid_path,
              "--log", log_path, "--verb", "3"],
             env=env, preexec_fn=lambda: os.umask(0), stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=start_out, stderr=start_out)
+        os.close(start_out)
         for _ in range(50):
             if os.path.exists(sock):
                 break
             time.sleep(0.1)
         if r.returncode != 0 or not os.path.exists(sock):
-            try:
-                tail = " | ".join(open(log_path).read().splitlines()[-3:])
-            except OSError:
-                tail = ""
+            lines = []
+            for p in (start_path, log_path):   # openvpn's own words
+                try:
+                    lines += open(p, errors="replace").read().splitlines()
+                except OSError:
+                    pass
+            import re
+            lines = [re.sub(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ", "", x) for x in lines]
+            tail = " | ".join([x for x in lines if x and not x.startswith("Exiting due to")][-2:])
             _stop(uid, openvpn)
             _fail(f"openvpn didn't start. {tail}", 3)
         print(sock)

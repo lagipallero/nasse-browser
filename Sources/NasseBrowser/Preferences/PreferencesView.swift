@@ -361,6 +361,9 @@ struct VPNPreferences: View {
                         Label("Not set up", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
                     Spacer()
+                    if vpn.helperInstalled && vpn.helperOutdated {
+                        Button("Update VPN Helper…") { run { try await vpn.installHelper() } }
+                    }
                     if vpn.helperInstalled {
                         Button("Remove Helper…") { run { try await vpn.uninstallHelper() } }
                     } else {

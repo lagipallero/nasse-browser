@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, Signal
 from . import applog
 from .applog import ERROR, INFO, WARNING
 from .util import CONFIG_DIR, RESOURCES, on_main, run_async
-from .vpn_helper import ConfigError, Prepared, prepare
+from .vpn_helper import HELPER_VERSION, ConfigError, Prepared, modernize, prepare
 
 OFF, NOT_NEEDED, DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING, FAILED = (
     "off", "not_needed", "disconnected", "connecting", "connected", "reconnecting", "failed")
@@ -257,12 +257,20 @@ class VPNManager(QObject):
             if not _helper_present():
                 raise VPNError("The VPN helper isn't set up. Use “Set Up VPN Helper…” in Settings → VPN "
                                "(one time, needs your password).")
-            r = self._sudo(["connect"], stdin=CONFIG_FILE.read_text())
+            # Configs imported before an option was known to be outdated get fixed here too.
+            text, changes = modernize(CONFIG_FILE.read_text())
+            if changes:
+                CONFIG_FILE.write_text(text)
+                applog.log.add_threadsafe(INFO, "VPN", f"Updated the VPN config: {'; '.join(changes)}")
+            r = self._sudo(["connect"], stdin=text)
             if r.returncode != 0:
                 err = r.stderr.strip()
                 if "password is required" in err or "not allowed" in err:
                     raise VPNError("The VPN helper isn't set up for this user. Use “Set Up VPN Helper…” in Settings → VPN.")
-                raise VPNError(err.replace("vpn-helper: ", "") or "The VPN helper failed.")
+                message = err.replace("vpn-helper: ", "") or "The VPN helper failed."
+                applog.log.add_threadsafe(ERROR, "VPN", f"Couldn't start the VPN: {message}")
+                on_main(lambda: self._set(FAILED, error=message))
+                raise VPNError(message)
             attached.clear()
             on_main(lambda: (self._attach(), attached.set()))
             attached.wait(5)
@@ -274,8 +282,27 @@ class VPNManager(QObject):
         if self._result is not None:
             message = self._result
             on_main(lambda: (self.disconnect(), self._set(FAILED, error=message)))
+            applog.log.add_threadsafe(ERROR, "VPN", f"VPN connection failed: {message}")
             raise VPNError(message)
         step("VPN connected")
+
+    @property
+    def helper_outdated(self) -> bool:
+        return self.helper_installed and not self.helper_status.startswith(f"nasse-browser vpn-helper {HELPER_VERSION};")
+
+    def auto_connect_blocking(self, host: str, port: int) -> bool:
+        """Worker thread. The NAS stopped answering: if the VPN is on but not up, try bringing it
+        up (at most every 30 seconds). Returns True if it came up."""
+        now = time.monotonic()
+        if not self.enabled or self.is_up or self.state == CONNECTING or now - getattr(self, "_last_auto", 0) < 30:
+            return False
+        self._last_auto = now
+        applog.log.add_threadsafe(INFO, "VPN", "The NAS isn't answering: connecting the VPN")
+        try:
+            self.ensure_connected_blocking(host, port)
+        except VPNError:
+            return False
+        return True
 
     def _attach(self) -> None:
         try:

@@ -10,7 +10,7 @@ import Darwin
 import Foundation
 import VPNConfig
 
-let helperVersion = "1"
+let helperVersion = "2"
 
 // When not running as root, NASSE_VPN_TEST_ROOT lets the tests exercise everything in a scratch
 // folder (sudo resets the environment, so this can't affect the real, root-run helper).
@@ -37,6 +37,7 @@ let userName = String(cString: pw.pointee.pw_name)
 let socketPath = "\(runDir)/vpn-\(uid).sock"
 let pidPath = "\(runDir)/vpn-\(uid).pid"
 let logPath = "\(runDir)/vpn-\(uid).log"
+let startPath = "\(runDir)/vpn-\(uid).start"     // openvpn's output before its log opens (option errors)
 let configPath = "\(configDir)/vpn-\(uid).ovpn"
 
 /// The openvpn we run must not be changeable without administrator rights.
@@ -141,14 +142,21 @@ case "connect":
         "OPENSSL_MODULES": "/var/empty",
         "OPENSSL_ENGINES": "/var/empty",
     ]
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
+    unlink(startPath)
+    let startFD = open(startPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+    let startOut = startFD >= 0 ? FileHandle(fileDescriptor: startFD, closeOnDealloc: true) : FileHandle.nullDevice
+    p.standardOutput = startOut
+    p.standardError = startOut
     do { try p.run() } catch { fail("can't start openvpn: \(error.localizedDescription)") }
     p.waitUntilExit()                          // returns once openvpn has gone to the background
     for _ in 0..<50 where access(socketPath, F_OK) != 0 { usleep(100_000) }
     guard access(socketPath, F_OK) == 0 else {
-        let tail = (try? String(contentsOfFile: logPath, encoding: .utf8))?
-            .split(separator: "\n").suffix(3).joined(separator: " | ") ?? ""
+        // openvpn's own words: option errors go to its output before the log file exists.
+        let text = [startPath, logPath].compactMap { try? String(contentsOfFile: $0, encoding: .utf8) }.joined(separator: "\n")
+        let tail = text.split(separator: "\n")
+            .map { $0.replacingOccurrences(of: #"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d "#, with: "", options: .regularExpression) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("Exiting due to") }
+            .suffix(2).joined(separator: " | ")
         stopRunning()                          // don't leave a half-started openvpn behind
         fail("openvpn didn't start. \(tail)", 3)
     }
