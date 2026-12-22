@@ -143,12 +143,13 @@ struct ServerPreferences: View {
                 Spacer()
                 Button("Revert") { load() }
                     .disabled(!isDirty)
-                Button("Save & Connect") {
+                // Saving is all it takes: the app connects with the new settings by itself.
+                Button("Save") {
                     app.save(draft, password: password)
                     closeAndShowBrowser()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isComplete || app.connection == .connecting)
+                .disabled(!draft.isComplete)
             }
         }
         .onAppear { if !loaded { load() } }
@@ -243,7 +244,7 @@ struct BrowserPreferences: View {
             }
 
             PrefSection(title: "Search",
-                        footer: "Quick search: start typing in the file list (or press ⌘F) to filter the opened folders by name; press Return to Deep Search the whole server. When quick search is off, typing jumps to the first item whose name starts with what you type, as in Finder.") {
+                        footer: "Quick search: the search field in the toolbar filters the opened folders by name. Start typing in the file list (or press ⌘F) to jump to it; press Return to Deep Search the whole server. When quick search is off, the field is hidden and typing jumps to the first item whose name starts with what you type, as in Finder.") {
                 Toggle("Enable quick search", isOn: $searchEnabled)
             }
         }
@@ -385,12 +386,9 @@ struct VPNPreferences: View {
                     Text(vpn.stateText).lineLimit(3)
                     Spacer()
                     if busy { ProgressView().controlSize(.small) }
-                    if vpn.isUp {
-                        Button("Disconnect") { vpn.disconnect() }
-                    } else {
-                        Button("Connect Now") { connectNow() }
-                            .disabled(busy || configName.isEmpty || !vpn.helperInstalled)
-                    }
+                    Button("Test") { test() }
+                        .help("Connects the VPN (if it isn't already) and checks that the server answers through it")
+                        .disabled(busy || configName.isEmpty || !vpn.helperInstalled)
                 }
                 if let message {
                     Text(message).font(.callout)
@@ -446,12 +444,31 @@ struct VPNPreferences: View {
         }
     }
 
-    private func connectNow() {
+    /// Connects the VPN if it isn't up, then checks that the server answers through it. Afterwards the
+    /// VPN stays as the app wants it: a test connection is closed again if the VPN is turned off.
+    private func test() {
         saveSecrets()
-        let defaultPort = app.settings.scheme == "https" ? 443 : 80
+        let host = app.settings.host
+        let port = Int(app.settings.port) ?? (app.settings.scheme == "https" ? 443 : 80)
+        let wasUp = vpn.isUp
         run {
-            try await vpn.ensureConnected(host: app.settings.host, port: Int(app.settings.port) ?? defaultPort,
-                                          force: true) { _ in }
+            defer { if !wasUp && !vpn.enabled && vpn.isUp { vpn.disconnect() } }
+            if !vpn.isUp {
+                try await vpn.ensureConnected(host: host, port: port, force: true) { _ in }
+            }
+            guard vpn.isUp else { throw VPNError("The VPN didn’t connect: \(vpn.stateText)") }
+            let address = vpn.localIP.map { " (VPN address \($0))" } ?? ""
+            guard !host.isEmpty else {
+                show("✔ The VPN works\(address). Enter the server address (Server tab) to test reaching it.", error: false)
+                return
+            }
+            let start = Date()
+            if await VPNManager.tcpReachable(host: host, port: port, timeout: 6) {
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                show("✔ The VPN works\(address), and the server \(host) answers on port \(port) (\(ms) ms).", error: false)
+            } else {
+                show("The VPN connected\(address), but the server \(host) doesn’t answer on port \(port) through it.", error: true)
+            }
         }
     }
 

@@ -13,12 +13,13 @@ build it with `./build-linux.sh`, which writes `build/nasse-browser-linux.tar.gz
   - **Open in VLC** (right-click a file) streams it from the NAS, and seeking works. Settings → Browser can
     switch to another app (IINA, mpv, QuickTime…) or the system default app. **Open with Default App**
     downloads the file to a temporary folder first, then opens it.
-  - **Live connection status** in the middle of the toolbar shows the server and its response time, checked
-    every 10 s. Click it for details and Reconnect.
-  - **Type to filter**: start typing in the list or press ⌘F (quick search), and a search box
-    appears. It filters the opened folders by name. ↓ moves to the results; Esc closes the search.
-  - **Deep search**: click the toolbar search button, press Return in the filter box, or press ⇧⌘F to search
-    the whole NAS in the Deep Search window. The "Search folders" and "Search files" checkboxes choose which results show. Results appear as folders are scanned. Click a result to show it in the browser; double-click
+  - **Live connection status** on the left of the toolbar shows the server and whether it is online, checked
+    every 5 s. Click it for details (response time, speeds) and Reconnect.
+  - **Search field** on the right of the toolbar (quick search): it filters the opened folders by name.
+    Start typing in the list or press ⌘F to jump to it. ↓ moves to the results; Esc clears the filter.
+  - **Deep search**: press Return in the search field, or press ⇧⌘F, to search
+    the whole server in the Deep Search window. A space matches any one character, so "you can" also finds
+    "you.can" and "you_can". The "Search folders" and "Search files" checkboxes choose which results show. Results appear as folders are scanned. Click a result to show it in the browser; double-click
     to switch to it.
   - Upload and download are in the File menu (⌘U, ⌘D, ⇧⌘D) and the right-click menu.
 - **Splash screen** while connecting at launch (and when reconnecting).

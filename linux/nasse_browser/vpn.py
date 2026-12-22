@@ -128,6 +128,9 @@ class VPNManager(QObject):
         self.local_ip: str | None = None
         self.server: str | None = None
         self.bytes_in = self.bytes_out = 0
+        self._auto_lock = threading.Lock()
+        self._last_auto = float("-inf")
+        self._auto_failures = 0
         self.connected_since: float | None = None
         self.helper_installed = False
         self.helper_status = ""
@@ -352,19 +355,27 @@ class VPNManager(QObject):
     def helper_outdated(self) -> bool:
         return self.helper_installed and not self.helper_status.startswith(f"nasse-browser vpn-helper {HELPER_VERSION};")
 
-    def auto_connect_blocking(self, host: str, port: int) -> bool:
-        """Worker thread. The server stopped answering: if the VPN is on but not up, try bringing it
-        up (at most every 30 seconds). Returns True if it came up."""
-        now = time.monotonic()
-        if not self.enabled or self.is_up or self.state == CONNECTING or now - getattr(self, "_last_auto", 0) < 30:
-            return False
-        self._last_auto = now
-        applog.log.add_threadsafe(INFO, "VPN", "The server isn't answering: connecting the VPN")
+    def auto_connect_blocking(self, host: str, port: int,
+                              reason: str = "The server isn't answering: connecting the VPN") -> bool:
+        """Worker thread. If the VPN is on but not up, try bringing it up: at most every 30 seconds,
+        and more slowly (up to every 5 minutes) while it keeps failing, so a VPN server doesn't block
+        us for too many failed logins. Returns True if it came up."""
+        with self._auto_lock:
+            now = time.monotonic()
+            wait = min(300, 30 * 2 ** min(self._auto_failures, 4))
+            if not self.enabled or self.is_up or self.state in (CONNECTING, RECONNECTING) \
+                    or now - self._last_auto < wait:
+                return False
+            self._last_auto = now
+        applog.log.add_threadsafe(INFO, "VPN", reason)
+        ok = False
         try:
             self.ensure_connected_blocking(host, port)
+            ok = True
         except VPNError:
-            return False
-        return True
+            pass
+        self._auto_failures = 0 if ok else self._auto_failures + 1
+        return ok
 
     def _attach(self) -> None:
         try:

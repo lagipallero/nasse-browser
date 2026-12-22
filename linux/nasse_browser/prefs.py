@@ -1,6 +1,9 @@
 """Settings dialog: Server, Browser and Transfers tabs (sized to their content, no scrolling)."""
 from __future__ import annotations
 
+import socket
+import time
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QRadioButton,
@@ -9,6 +12,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFil
 from .connection import CONNECTED, CONNECTING, FAILED, Connection
 from .settings import VENDORS, ServerSettings, Settings, detect_player
 from .util import DEFAULT_HIDE_PATTERNS, run_async
+from .vpn import VPNError
 
 
 def _note(text: str) -> QLabel:
@@ -107,7 +111,7 @@ class SettingsDialog(QDialog):
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         revert = QPushButton("Revert")
-        self.save = QPushButton("Save && Connect")
+        self.save = QPushButton("Save")   # the app connects with the new settings by itself
         self.save.setDefault(True)
         row = QHBoxLayout()
         row.addWidget(self.status, 1)
@@ -260,7 +264,8 @@ class SettingsDialog(QDialog):
         self.vpn_state = QLabel()
         self.vpn_state.setWordWrap(True)
         self.vpn_state.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.vpn_connect = QPushButton()
+        self.vpn_connect = QPushButton("Test")
+        self.vpn_connect.setToolTip("Connects the VPN (if it isn't already) and checks that the server answers through it")
         sr.addWidget(self.vpn_state, 1)
         sr.addWidget(self.vpn_connect)
 
@@ -303,8 +308,8 @@ class SettingsDialog(QDialog):
             self.vpn_helper_label.setStyleSheet("color: #d97706;")
             self.vpn_helper_button.setText("Set Up VPN Helper…")
         self.vpn_state.setText(vpn.state_text())
-        self.vpn_connect.setText("Disconnect" if vpn.is_up else "Connect Now")
-        self.vpn_connect.setEnabled(vpn.is_up or (bool(st.get("vpn_config_name")) and vpn.helper_installed))
+        if not getattr(self, "_vpn_testing", False):
+            self.vpn_connect.setEnabled(bool(st.get("vpn_config_name")) and vpn.helper_installed)
 
     def _choose_ovpn(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose your OpenVPN config", "",
@@ -374,18 +379,53 @@ class SettingsDialog(QDialog):
         self.conn.vpn.check_helper(self._vpn_refresh)
 
     def _vpn_connect_clicked(self) -> None:
+        """Test: connects the VPN if it isn't up, then checks that the server answers through it.
+        Afterwards the VPN stays as the app wants it: a test connection is closed again if the VPN
+        is turned off."""
         vpn, server = self.conn.vpn, self.conn.server
-        if vpn.is_up:
-            vpn.disconnect()
-            return
         self.settings.set("vpn_username", self.vpn_user.text().strip())
         self.conn.passwords.save_secret("vpn-password", self.vpn_pass.text())
         self.conn.passwords.save_secret("vpn-key-password", self.vpn_keypass.text())
+        host = server.host
         port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
+        was_up = vpn.is_up
+        self._vpn_testing = True
         self.vpn_connect.setEnabled(False)
-        run_async(lambda: vpn.ensure_connected_blocking(server.host, port, force=True),
-                  lambda _: self._vpn_refresh(),
-                  lambda e: (self._vpn_refresh(), QMessageBox.warning(self, "VPN", str(e))))
+        self.vpn_connect.setText("Testing…")
+
+        def work():
+            if not vpn.is_up:
+                vpn.ensure_connected_blocking(host, port, force=True)
+            if not vpn.is_up:
+                raise VPNError(f"The VPN didn't connect: {vpn.state_text()}")
+            address = f" (VPN address {vpn.local_ip})" if vpn.local_ip else ""
+            if not host:
+                return True, f"✔ The VPN works{address}. Enter the server address (Server tab) to test reaching it."
+            t0 = time.monotonic()
+            try:
+                socket.create_connection((host, port), timeout=6).close()
+            except OSError:
+                return False, f"The VPN connected{address}, but the server {host} doesn't answer on port {port} through it."
+            ms = int((time.monotonic() - t0) * 1000)
+            return True, f"✔ The VPN works{address}, and the server {host} answers on port {port} ({ms} ms)."
+
+        def finish():
+            if not was_up and not vpn.enabled and vpn.is_up:
+                vpn.disconnect()        # only a test: the VPN is turned off
+            self._vpn_testing = False
+            self.vpn_connect.setText("Test")
+            self._vpn_refresh()
+
+        def done(result):
+            finish()
+            ok, text = result
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "VPN test", text)
+
+        def failed(e):
+            finish()
+            QMessageBox.warning(self, "VPN test", str(e))
+
+        run_async(work, done, failed)
 
     # ------------------------------------------------------------------ Browser
 
@@ -451,9 +491,9 @@ class SettingsDialog(QDialog):
         quick.setChecked(st.get("quick_search"))
         quick.toggled.connect(lambda on: st.set("quick_search", on))
         d.addWidget(quick)
-        d.addWidget(_note("Quick search: start typing in the file list (or press Ctrl+F) to filter the opened folders "
-                          "by name; press Enter to Deep Search the whole server. When it's off, typing jumps to the first "
-                          "matching name instead."))
+        d.addWidget(_note("Quick search: the search field in the toolbar filters the opened folders by name. Start "
+                          "typing in the file list (or press Ctrl+F) to jump to it; press Enter to Deep Search the whole "
+                          "server. When it's off, the field is hidden and typing jumps to the first matching name instead."))
 
         lay = QVBoxLayout(w)
         for box in (safety, opening, hidden, search):

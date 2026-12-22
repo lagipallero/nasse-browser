@@ -53,6 +53,7 @@ final class DeepSearch: ObservableObject {
         isRunning = true
         let started = Date()
         let hidden = NameFilter.activePatterns
+        let matcher = NameMatcher(q)
 
         task = Task { [weak self] in
             var pending: [String] = [""]
@@ -90,7 +91,7 @@ final class DeepSearch: ObservableObject {
                     for e in entries where !NameFilter.matches(e.name, hidden) {
                         let path = RemotePath.join(dir, e.name)
                         if e.isDir { pending.append(path) }
-                        if e.name.localizedStandardContains(q) {
+                        if matcher.matches(e.name) {
                             buffer.append(SearchResult(path: path, name: e.name, isDir: e.isDir,
                                                        size: e.size, modTime: e.modTime))
                         }
@@ -256,5 +257,31 @@ struct DeepSearchView: View {
             openWindow(id: "browser")
         }
         Task { await BrowserController.shared.reveal(path: id, activate: activateBrowser) }
+    }
+}
+
+/// Deep Search name matching: "contains", ignoring case and accents. A space in the query
+/// matches any one character, so "you can" finds "you can", "you.can" and "you_can".
+struct NameMatcher: Sendable {
+    private let plain: String
+    private let pattern: NSRegularExpression?
+
+    init(_ query: String) {
+        let parts = query.split(whereSeparator: \.isWhitespace).map { Self.fold(String($0)) }
+        plain = parts.joined()
+        pattern = parts.count > 1
+            ? try? NSRegularExpression(pattern: parts.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "."),
+                                       options: [.dotMatchesLineSeparators])
+            : nil
+    }
+
+    func matches(_ name: String) -> Bool {
+        let n = Self.fold(name)
+        guard let pattern else { return n.contains(plain) }
+        return pattern.firstMatch(in: n, range: NSRange(n.startIndex..., in: n)) != nil
+    }
+
+    private static func fold(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
     }
 }

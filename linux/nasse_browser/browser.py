@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QItemSelectionModel, QModelIndex, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QPainter, \
     QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+from PySide6.QtWidgets import (QGraphicsOpacityEffect, QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QStyle, QToolBar, QToolButton, QTreeView, QVBoxLayout, QWidget)
 
@@ -148,7 +148,6 @@ class BrowserWindow(QMainWindow):
         lay = QVBoxLayout(central)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        lay.addWidget(self.search_bar)
         lay.addWidget(self.tree, 1)
         self.placeholder = QLabel()
         self.placeholder.setAlignment(Qt.AlignCenter)
@@ -228,28 +227,19 @@ class BrowserWindow(QMainWindow):
         self.tree = t
 
     def _build_search_bar(self) -> None:
-        bar = QWidget()
-        lay = QHBoxLayout(bar)
-        lay.setContentsMargins(8, 6, 8, 6)
-        icon = QLabel()
-        icon.setPixmap(theme_icon("edit-find", QStyle.SP_FileDialogContentsView).pixmap(16, 16))
+        """The always-visible search field in the toolbar: filters the opened folders by name."""
         self.search_field = QLineEdit()
-        self.search_field.setPlaceholderText("Filter by name · Enter: Deep Search the whole server · Esc: close")
+        self.search_field.setPlaceholderText("Filter · Enter: Deep Search")
+        self.search_field.setToolTip("Filter the opened folders by name (Ctrl+F; typing in the list starts here too). "
+                                     "Enter searches the whole server (Deep Search, Ctrl+Shift+F). "
+                                     "Down arrow moves to the list, Esc clears.")
         self.search_field.setClearButtonEnabled(True)
-        close = QToolButton()
-        close.setIcon(theme_icon("window-close", QStyle.SP_TitleBarCloseButton))
-        close.setAutoRaise(True)
-        close.setToolTip("Close (Esc)")
-        lay.addWidget(icon)
-        lay.addWidget(self.search_field, 1)
-        lay.addWidget(close)
-        bar.hide()
+        self.search_field.addAction(theme_icon("edit-find", QStyle.SP_FileDialogContentsView),
+                                    QLineEdit.LeadingPosition)
+        self.search_field.setFixedWidth(260)
         self.search_field.textChanged.connect(self._apply_quick_search)
-        self.search_field.returnPressed.connect(
-            lambda: self.search_field.text().strip() and self.deep_search.emit(self.search_field.text().strip()))
-        close.clicked.connect(self.end_quick_search)
+        self.search_field.returnPressed.connect(lambda: self.deep_search.emit(self.search_field.text().strip()))
         self.search_field.installEventFilter(self)
-        self.search_bar = bar
 
     def eventFilter(self, obj, e) -> bool:
         if obj is self.search_field and e.type() == e.Type.KeyPress:
@@ -289,7 +279,7 @@ class BrowserWindow(QMainWindow):
         self.a_quit = self._act("Quit", lambda: self.close_app(), "Ctrl+Q")
         self.a_settings = self._act("Settings…", self.show_settings.emit, "Ctrl+,",
                                     theme_icon("preferences-system", QStyle.SP_FileDialogDetailedView))
-        self.a_quick = self._act("Quick Search", lambda: self.begin_quick_search(""), "Ctrl+F")
+        self.a_quick = self._act("Search", lambda: self.begin_quick_search(""), "Ctrl+F")
         self.a_deep = self._act("Deep Search…", lambda: self.deep_search.emit(self.search_field.text().strip()),
                                 "Ctrl+Shift+F", theme_icon("system-search", QStyle.SP_FileDialogContentsView))
         self.a_refresh = self._act("Refresh", self.refresh_all, QKeySequence.Refresh,
@@ -336,12 +326,13 @@ class BrowserWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
-        tb.addAction(self.a_deep)
-        self.toolbar = tb
-        tb.addAction(self.a_new_folder)
-        tb.addAction(self.a_delete)
+        self.search_action = tb.addWidget(self.search_field)
+        self.search_action.setVisible(self.settings.get("quick_search"))
+        gap = QWidget()
+        gap.setFixedWidth(6)
+        tb.addWidget(gap)
         tb.addAction(self.a_transfers)
-        self.a_deep.setToolTip("Deep Search the whole server (Ctrl+Shift+F). To filter the list, just start typing.")
+        self.toolbar = tb
 
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
@@ -384,6 +375,7 @@ class BrowserWindow(QMainWindow):
         for a in (self.a_new_folder, self.a_upload, self.a_upload_dir, self.a_refresh, self.a_quick, self.a_deep,
                   self.a_expand_all, self.a_collapse_all):
             a.setEnabled(connected)
+        self.search_field.setEnabled(connected)
         self.setWindowTitle(f"nasse-browser — {self.conn.server.display_name}" if self.conn.server.is_complete
                             else "nasse-browser")
         self._update_pill()
@@ -414,6 +406,18 @@ class BrowserWindow(QMainWindow):
             color, text = "#9ca3af", "No server"
         self.pill.setIcon(_dot(color))
         self.pill.setText(text)
+        self._set_grayed(offline)
+
+    def _set_grayed(self, grayed: bool) -> None:
+        """Grays out the list while the server is offline (the app keeps trying by itself)."""
+        if grayed == (self.tree.viewport().graphicsEffect() is not None):
+            return
+        if grayed:
+            effect = QGraphicsOpacityEffect(self.tree.viewport())
+            effect.setOpacity(0.4)
+            self.tree.viewport().setGraphicsEffect(effect)
+        else:
+            self.tree.viewport().setGraphicsEffect(None)
 
     def _fill_pill_menu(self) -> None:
         c, m = self.conn, self.pill_menu
@@ -477,9 +481,7 @@ class BrowserWindow(QMainWindow):
             on = self.settings.get("quick_search")
             self.tree.quick_search_enabled = on
             self.a_quick.setEnabled(on and self.conn.is_connected)
-            button = self.toolbar.widgetForAction(self.a_deep)
-            if button is not None:
-                button.setVisible(on)
+            self.search_action.setVisible(on)
             if not on:
                 self.end_quick_search()
         elif key == "read_only":
@@ -568,25 +570,25 @@ class BrowserWindow(QMainWindow):
     # ================================================================ quick search
 
     def begin_quick_search(self, text: str) -> None:
+        """Typing in the list (or Ctrl+F with no text): the search field takes the focus."""
         if not self.settings.get("quick_search") or not self.conn.is_connected:
             return
-        if not self.search_bar.isVisible():
-            self._expanded_before_search = self._expanded_paths()
-            self.search_bar.show()
-            self.search_field.setText(text)
-        else:
-            self.search_field.setText(self.search_field.text() + text)
         self.search_field.setFocus()
-        self.search_field.end(False)
+        if text:
+            self.search_field.setText(self.search_field.text() + text)
+            self.search_field.end(False)
+        else:
+            self.search_field.selectAll()
 
     def end_quick_search(self) -> None:
-        if not self.search_bar.isVisible():
-            return
-        self.search_bar.hide()
-        self.search_field.clear()   # → _apply_quick_search("")
+        """Clears the filter and gives the focus back to the list."""
+        if self.search_field.text():
+            self.search_field.clear()   # → _apply_quick_search("")
         self.tree.setFocus()
 
     def _apply_quick_search(self, text: str) -> None:
+        if text.strip() and self._expanded_before_search is None:
+            self._expanded_before_search = self._expanded_paths()   # restored when the filter is cleared
         self.proxy.set_query(text)
         if self.proxy.query:
             self._expand_matches(QModelIndex())
@@ -596,8 +598,7 @@ class BrowserWindow(QMainWindow):
                 node = self.model.find(p)
                 if node is not None and node.children is not None:
                     self.tree.expand(self.proxy.index_for(node))
-            if not self.search_bar.isVisible():
-                self._expanded_before_search = None
+            self._expanded_before_search = None
         self._update_status()
 
     def _expand_matches(self, parent: QModelIndex) -> None:

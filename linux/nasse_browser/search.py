@@ -1,7 +1,9 @@
 """Deep Search: walks the whole server by name (WebDAV has no server-side search)."""
 from __future__ import annotations
 
+import re
 import threading
+import unicodedata
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -20,6 +22,22 @@ from .util import fmt_bytes, fmt_date, fmt_duration_fixed, name_hidden, on_main,
 
 RESULT_LIMIT = 10_000
 PARALLEL = 8
+
+
+def _fold(s: str) -> str:
+    """Case- and accent-insensitive form of a name."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s.casefold()) if not unicodedata.combining(c))
+
+
+def name_matcher(query: str):
+    """Deep Search name matching: "contains", ignoring case and accents. A space in the query
+    matches any one character, so "you can" finds "you can", "you.can" and "you_can"."""
+    parts = [_fold(p) for p in query.split()]
+    if len(parts) <= 1:
+        needle = "".join(parts)
+        return lambda name: needle in _fold(name)
+    rx = re.compile(".".join(re.escape(p) for p in parts), re.S)
+    return lambda name: rx.search(_fold(name)) is not None
 
 
 @dataclass
@@ -63,7 +81,7 @@ class DeepSearch(QObject):
         cancel = threading.Event()
         self._cancel = cancel
         hidden = self.settings.hide_patterns()
-        needle = q.casefold()
+        matches = name_matcher(q)
         started = time.monotonic()
 
         def list_dir(path):
@@ -94,7 +112,7 @@ class DeepSearch(QObject):
                             path, is_dir = rjoin(directory, name), bool(e.get("IsDir"))
                             if is_dir:
                                 pending.append(path)
-                            if needle in name.casefold():
+                            if matches(name):
                                 buffer.append(Result(path, name, is_dir, -1 if is_dir else int(e.get("Size") or 0),
                                                      parse_rfc3339(e.get("ModTime"))))
                                 found += 1

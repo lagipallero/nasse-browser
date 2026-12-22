@@ -225,12 +225,20 @@ class RemoteModel(QAbstractItemModel):
         def done(entries):
             node.loading = False
             self._set_loading(-1)
+            if not self._attached(node):
+                # The list was reset (e.g. reconnected) while this folder loaded: the node is gone,
+                # and inserting rows for it would leave blank rows in the view.
+                self._finish_load(node, False)
+                return
             self._merge(node, entries)
             self._finish_load(node, True)
 
         def failed(e):
             node.loading = False
             self._set_loading(-1)
+            if not self._attached(node):
+                self._finish_load(node, False)
+                return
             if isinstance(e, RcError) and e.not_found and node.parent is not None:
                 self.load(node.parent)       # the folder vanished: refresh its parent
             elif node.children is None:
@@ -241,6 +249,12 @@ class RemoteModel(QAbstractItemModel):
             self._finish_load(node, False)
 
         run_async(work, done, failed)
+
+    def _attached(self, node: Node) -> bool:
+        """True if `node` is still part of the current tree (not of one replaced by reset())."""
+        while node.parent is not None:
+            node = node.parent
+        return node is self.root
 
     def _finish_load(self, node: Node, ok: bool) -> None:
         waiters, node.waiters = node.waiters, []

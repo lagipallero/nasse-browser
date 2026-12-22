@@ -18,18 +18,13 @@ struct BrowserView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack(alignment: .topTrailing) {
+            ZStack {
                 OutlineHost(controller: browser)
-                    .opacity(app.isConnected ? 1 : 0)
+                    .opacity(app.isConnected ? (offline ? 0.4 : 1) : 0)   // grayed out while the server is offline
+                    .saturation(offline ? 0 : 1)
+                    .animation(.easeInOut(duration: 0.2), value: offline)
                 if !app.isConnected { placeholder }
-                if browser.isSearching && app.isConnected {
-                    SearchBox(browser: browser)
-                        .padding(.top, 34)      // just below the column headers
-                        .padding(.trailing, 16)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
             }
-            .animation(.easeOut(duration: 0.15), value: browser.isSearching)
             Divider()
             statusBar
         }
@@ -54,6 +49,11 @@ struct BrowserView: View {
             if app.connection == .notConfigured && !app.settings.isComplete { openSettings() }
             browser.loadIfNeeded()
         }
+    }
+
+    /// Connected, but the server isn't answering right now (the app keeps trying by itself).
+    private var offline: Bool {
+        app.isConnected && (!app.serverReachable || transfers.waitingForConnection)
     }
 
     @ViewBuilder private var placeholder: some View {
@@ -141,25 +141,19 @@ struct BrowserView: View {
                 .help("Refresh (⌘R)")
                 .disabled(!app.isConnected)
         }
-        ToolbarItemGroup(placement: .primaryAction) {
-            if searchEnabled {
-                Button {
-                    // Carry over what was typed in the list filter, if anything.
-                    let q = browser.searchText.trimmingCharacters(in: .whitespaces)
-                    if !q.isEmpty { DeepSearch.shared.start(q) }
-                    openWindow(id: "search")
-                } label: {
-                    Label("Deep Search", systemImage: "magnifyingglass")
-                }
-                .help("Deep Search the whole server (⇧⌘F). To filter the list, just start typing in it (⌘F).")
-                .disabled(!app.isConnected)
+        // (.primaryAction would sit on the left, next to the status, on macOS.)
+        ToolbarItem(placement: .automatic) { Spacer() }
+        if searchEnabled {
+            ToolbarItem(placement: .automatic) {
+                ToolbarSearchField(browser: browser)
+                    .frame(width: 220)
+                    .disabled(!app.isConnected)
             }
-            Button { browser.newFolder() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
-                .help("New Folder (⇧⌘N)")
-                .disabled(!app.isConnected)
-            Button { browser.deleteSelection() } label: { Label("Delete", systemImage: "trash") }
-                .help("Delete selection (⌘⌫)")
-                .disabled(!app.isConnected || !browser.hasSelection)
+        }
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed)     // its own button, not inside the search field's background
+        }
+        ToolbarItem(placement: .automatic) {
             Button { openWindow(id: "transfers") } label: {
                 Label("Transfers", systemImage: "arrow.up.arrow.down.circle")
                     .overlay(alignment: .topTrailing) {
@@ -338,55 +332,67 @@ struct ConnectionStatusPill: View {
     }()
 }
 
-/// Small floating search field that filters the browser by name. Opens when you start typing in the list.
-struct SearchBox: View {
+/// Always-visible search field in the toolbar. Typing filters the opened folders by name
+/// (typing in the list starts here too); Return searches the whole server (Deep Search);
+/// ↓ moves to the list; Esc clears the filter.
+struct ToolbarSearchField: NSViewRepresentable {
     @ObservedObject var browser: BrowserController
-    @FocusState private var focused: Bool
     @Environment(\.openWindow) private var openWindow
 
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("Filter by name", text: $browser.searchText)
-                .textFieldStyle(.plain)
-                .frame(width: 190)
-                .focused($focused)
-                .onSubmit {
-                    // Return searches the whole server, not just the opened folders.
-                    let q = browser.searchText.trimmingCharacters(in: .whitespaces)
-                    guard !q.isEmpty else { return }
-                    DeepSearch.shared.start(q)
-                    openWindow(id: "search")
-                }
-                .onKeyPress(.downArrow) {
-                    browser.focusOutline(selectFirstMatch: true)
-                    return .handled
-                }
-                .onExitCommand { browser.endSearch() }
-            Button { browser.endSearch() } label: {
-                Image(systemName: "xmark.circle.fill")
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Close search (Esc). Press Return to search the whole server.")
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
-        .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
-        .onAppear(perform: takeFocus)
-        .onChange(of: browser.searchFocusRequest) { takeFocus() }
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = "Filter · Return: Deep Search"
+        field.sendsSearchStringImmediately = true
+        field.sendsWholeSearchString = false
+        field.delegate = context.coordinator
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.changed(_:))
+        field.toolTip = "Filter the opened folders by name (⌘F). Return searches the whole server (Deep Search, ⇧⌘F). ↓ moves to the list, Esc clears."
+        (field.cell as? NSSearchFieldCell)?.sendsActionOnEndEditing = false
+        browser.searchField = field
+        return field
     }
 
-    /// Focus the field with the cursor after the typed text (focusing normally selects it all,
-    /// so the next keystroke would replace the first character).
-    private func takeFocus() {
-        focused = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
-                editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != browser.searchText && field.currentEditor() == nil {
+            field.stringValue = browser.searchText
+        }
+        browser.searchField = field
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    @MainActor
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: ToolbarSearchField
+        init(_ parent: ToolbarSearchField) { self.parent = parent }
+
+        @objc func changed(_ field: NSSearchField) {
+            if parent.browser.searchText != field.stringValue { parent.browser.searchText = field.stringValue }
+        }
+
+        func controlTextDidChange(_ note: Notification) {
+            if let field = note.object as? NSSearchField { changed(field) }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            let browser = parent.browser
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)):
+                // Return searches the whole server, not just the opened folders.
+                let q = browser.searchText.trimmingCharacters(in: .whitespaces)
+                if !q.isEmpty { DeepSearch.shared.start(q) }
+                parent.openWindow(id: "search")
+                return true
+            case #selector(NSResponder.moveDown(_:)):
+                browser.focusOutline(selectFirstMatch: true)
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                browser.endSearch()
+                return true
+            default:
+                return false
             }
         }
     }
@@ -420,7 +426,7 @@ struct BrowserCommands: Commands {
                 .disabled(!app.isConnected || !browser.hasSelection)
         }
         CommandGroup(after: .toolbar) {
-            Button("Quick Search") { browser.toggleSearch() }
+            Button("Search") { browser.toggleSearch() }
                 .keyboardShortcut("f")
                 .disabled(!app.isConnected || !searchEnabled)
             Button("Deep Search…") { openWindow(id: "search") }

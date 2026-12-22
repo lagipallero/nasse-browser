@@ -122,20 +122,23 @@ final class VPNManager: ObservableObject {
     }
 
     private var lastAutoConnect = Date.distantPast
+    private var autoConnectFailures = 0
 
-    /// The server stopped answering: if the VPN is on but not up, try bringing it up
-    /// (at most every 30 seconds). Returns true if the VPN came up.
-    func autoConnect(host: String, port: Int) async -> Bool {
-        guard enabled, !isUp, Date().timeIntervalSince(lastAutoConnect) > 30 else { return false }
+    /// If the VPN is on but not up, try bringing it up: at most every 30 seconds, and more slowly
+    /// (up to every 5 minutes) while it keeps failing, so a VPN server doesn't block us for too
+    /// many failed logins. Returns true if the VPN came up.
+    func autoConnect(host: String, port: Int, reason: String = "The server isn't answering: connecting the VPN") async -> Bool {
+        let wait = min(300, 30.0 * pow(2, Double(min(autoConnectFailures, 4))))
+        guard enabled, !isUp, Date().timeIntervalSince(lastAutoConnect) > wait else { return false }
         if case .connecting = state { return false }
+        if case .reconnecting = state { return false }     // openvpn is already retrying by itself
         lastAutoConnect = Date()
-        AppLog.shared.add(.info, .vpn, "The server isn't answering: connecting the VPN")
+        AppLog.shared.add(.info, .vpn, reason)
         do {
             try await ensureConnected(host: host, port: port) { _ in }
-            return isUp
-        } catch {
-            return false
-        }
+        } catch {}
+        autoConnectFailures = isUp || state == .notNeeded ? 0 : autoConnectFailures + 1
+        return isUp
     }
 
     static func homebrewOpenVPN() -> String? {

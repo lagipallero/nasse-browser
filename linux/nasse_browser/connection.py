@@ -64,6 +64,7 @@ class Connection(QObject):
         self.state = NOT_CONFIGURED
         self.error = ""
         self.retrying = False
+        self._refused = 0      # failed attempts in a row that weren't network trouble
         self.reachable = True
         self.latency_ms: int | None = None
         # The last check got no answer in time, but transfers are still moving data:
@@ -184,6 +185,7 @@ class Connection(QObject):
             self.latency_ms, self.reachable, self.last_check = latency, True, time.time()
             self.busy = False
             self.error, self.retrying = "", False
+            self._refused = 0
             self._set_state(CONNECTED)
             total = int((time.monotonic() - start) * 1000)
             applog.log.info(("Server is back: connected to " if background else "Connected to ")
@@ -196,14 +198,20 @@ class Connection(QObject):
             if attempt != self._attempt:
                 return
             msg = str(e)
-            self.retrying = is_network_problem(msg)
+            # The app always keeps trying by itself. Network trouble is retried every 10 s; anything
+            # else (a wrong password, a certificate problem…) more and more slowly, up to every
+            # 5 minutes, so the server doesn't block us for too many failed logins.
+            network = is_network_problem(msg)
+            if not network:
+                self._refused += 1
+            delay = RETRY_INTERVAL if network else min(300, 30 * 2 ** min(self._refused - 1, 4))
+            when = f"in {delay} seconds" if delay < 60 else f"in {delay // 60} minute{'s' if delay >= 120 else ''}"
+            self.retrying = True
             self.error = describe(msg)
-            if not background:
-                applog.log.error(f"Connection to {server.url} failed: {msg}"
-                                 + (f" (retrying every {RETRY_INTERVAL} s)" if self.retrying else ""))
+            if not background or not network:
+                applog.log.error(f"Connection to {server.url} failed: {msg} (trying again {when})")
             self._set_state(FAILED)
-            if self.retrying:
-                self._retry.start()
+            self._retry.start(delay * 1000)
 
         run_async(work, done, failed)
 
@@ -215,9 +223,10 @@ class Connection(QObject):
         with self._stream_lock:
             self._stream_base = None
         self._health.stop()
-        self.error, self.retrying = message, False
-        applog.log.error(message, "rclone")
+        self.error, self.retrying = message, True
+        applog.log.error(message + " (reconnecting automatically)", "rclone")
         self._set_state(FAILED)
+        self._retry.start(2000)       # the connection is handled by the app, always
 
     def shutdown(self) -> None:
         self._health.stop()
@@ -271,6 +280,13 @@ class Connection(QObject):
                 self.server_unreachable.emit()
 
         timeout = BUSY_PROBE_TIMEOUT if self.data_flowing() else PROBE_TIMEOUT
+
+        # "Always" VPN: bring it back if it went down, even while the server still answers.
+        vpn = self.vpn
+        if vpn.enabled and self.settings.get("vpn_mode") != "when_needed" and not vpn.is_up:
+            server = self.server
+            port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
+            run_async(lambda: vpn.auto_connect_blocking(server.host, port, "The VPN is down: reconnecting it"))
 
         def probe_and_maybe_vpn():
             ms = self.probe(timeout)

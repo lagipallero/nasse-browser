@@ -158,9 +158,11 @@ final class AppModel: ObservableObject {
             settings = ServerSettings()
         }
         daemon.onUnexpectedExit = { [weak self] message in
-            self?.streamServer = nil
-            self?.connection = .failed(message)
-            AppLog.shared.add(.error, .rclone, message)
+            guard let self else { return }
+            self.streamServer = nil
+            self.connection = .failed(message + "\nReconnecting automatically…")
+            AppLog.shared.add(.error, .rclone, message + " (reconnecting automatically)")
+            self.scheduleRetry(after: 2)    // the connection is handled by the app, always
         }
     }
 
@@ -195,6 +197,8 @@ final class AppModel: ObservableObject {
     nonisolated static let connectTimeout: TimeInterval = 10
     private static let retryInterval: UInt64 = 10
     private var retryTask: Task<Void, Never>?
+    /// Failed attempts in a row that weren't network trouble (wrong password, certificate…).
+    private var refusedAttempts = 0
 
     /// `background`: an automatic retry after a network failure. No splash, no "Connecting…"
     /// state (the browser keeps showing the error until it works), and failures aren't re-logged.
@@ -280,25 +284,31 @@ final class AppModel: ObservableObject {
             connectionID += 1
             AppLog.shared.add(.info, .app, (background ? "Server is back: connected to " : "Connected to ")
                               + "\(settings.url) in \(Int(Date().timeIntervalSince(connectStart) * 1000)) ms (rclone \(rcloneVersion), server answered in \(latencyMs ?? 0) ms)")
+            refusedAttempts = 0
             startHealthMonitor()
         } catch {
             guard attempt == connectAttempt else { return }
-            let retry = Self.isNetworkProblem(error)
-            connection = .failed(Self.describe(error)
-                                 + (retry ? "\nTrying again automatically every \(Self.retryInterval) seconds." : ""))
-            if !background {
+            // The app always keeps trying by itself. Network trouble is retried every 10 s; anything
+            // else (a wrong password, a certificate problem…) more and more slowly, up to every
+            // 5 minutes, so the server doesn't block us for too many failed logins.
+            let network = Self.isNetworkProblem(error)
+            if !network { refusedAttempts += 1 }
+            let delay: UInt64 = network ? Self.retryInterval : min(300, 30 << UInt64(min(refusedAttempts - 1, 4)))
+            let when = delay < 60 ? "in \(delay) seconds" : "in \(delay / 60) minute\(delay >= 120 ? "s" : "")"
+            connection = .failed(Self.describe(error) + "\nTrying again automatically \(when).")
+            if !background || !network {
                 AppLog.shared.add(.error, .app, "Connection to \(settings.url) failed: \(error.localizedDescription)"
-                                  + (retry ? " (retrying every \(Self.retryInterval) s)" : ""))
+                                  + " (trying again \(when))")
             }
-            if retry { scheduleRetry() }
+            scheduleRetry(after: delay)
         }
     }
 
-    /// After a network failure, quietly try again until the server answers (e.g. the VPN comes back).
-    private func scheduleRetry() {
+    /// After a failure, quietly try again until it works (e.g. the VPN or the network comes back).
+    private func scheduleRetry(after seconds: UInt64) {
         retryTask?.cancel()
         retryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.retryInterval * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard let self, !Task.isCancelled, case .failed = self.connection else { return }
             self.retryTask = nil
             await self.connect(background: true)
@@ -373,6 +383,13 @@ final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.probeInterval * 1_000_000_000)
                 guard let self, !Task.isCancelled, self.isConnected else { continue }
+                // "Always" VPN: bring it back if it went down, even while the server still answers.
+                let vpn = VPNManager.shared
+                if vpn.enabled && vpn.mode == .always && !vpn.isUp {
+                    let port = Int(self.settings.port) ?? (self.settings.scheme == "https" ? 443 : 80)
+                    let host = self.settings.host
+                    Task { _ = await vpn.autoConnect(host: host, port: port, reason: "The VPN is down: reconnecting it") }
+                }
                 let busy = TransferManager.shared.movingData
                 let ms = await self.probeServer(timeout: busy ? Self.busyProbeTimeout : Self.probeTimeout)
                 guard !Task.isCancelled, self.isConnected else { continue }

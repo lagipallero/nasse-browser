@@ -15,13 +15,14 @@ final class BrowserController: NSObject, ObservableObject {
     @Published private(set) var selectionCount = 0
     @Published private(set) var isLoading = false
 
-    /// Type-to-search: the floating search box is shown while this is true.
-    @Published private(set) var isSearching = false
+    /// Text of the search field in the toolbar: filters the opened folders by name.
     @Published var searchText = "" {
         didSet { if searchText != oldValue { applyFilters() } }
     }
-    /// Bumped to ask the search box to take keyboard focus again.
-    @Published private(set) var searchFocusRequest = 0
+    /// True while the list is filtered.
+    var isSearching: Bool { !query.isEmpty }
+    /// The toolbar's search field (set by the field itself), for moving keyboard focus to it.
+    weak var searchField: NSSearchField?
 
     private var root = RemoteItem.makeRoot()
     private var hidePatterns = NameFilter.activePatterns
@@ -434,26 +435,33 @@ final class BrowserController: NSObject, ObservableObject {
 
     var searchEnabled: Bool { UserDefaults.standard.bool(forKey: PrefKey.searchEnabled) }
 
+    /// Typing in the list: the characters go to the search field, which takes the focus.
     func beginSearch(with text: String) {
         guard searchEnabled else { return }
-        if isSearching {
-            searchText += text
-        } else {
-            searchText = text
-            isSearching = true
-        }
-        searchFocusRequest += 1
+        searchText += text
+        focusSearchField(selectAll: false)
     }
 
+    /// ⌘F: focus the search field with its text selected.
     func toggleSearch() {
-        if isSearching { endSearch() } else { beginSearch(with: "") }
+        focusSearchField(selectAll: true)
     }
 
+    /// Clears the filter and gives the focus back to the list.
     func endSearch() {
-        guard isSearching else { return }
-        isSearching = false
         searchText = ""
+        searchField?.stringValue = ""
         outlineView.window?.makeFirstResponder(outlineView)
+    }
+
+    private func focusSearchField(selectAll: Bool) {
+        guard let field = searchField, let window = field.window else { return }
+        field.stringValue = searchText
+        window.makeFirstResponder(field)
+        // Focusing selects all the text; when typing, put the cursor after it so the next key adds to it.
+        if !selectAll, let editor = field.currentEditor() {
+            editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+        }
     }
 
     /// Moves keyboard focus from the search box to the list, selecting the first match.
