@@ -17,6 +17,7 @@ NOT_CONFIGURED, CONNECTING, CONNECTED, FAILED = "not_configured", "connecting", 
 
 CONNECT_TIMEOUT = 10   # first answer from the server
 PROBE_TIMEOUT = 6      # live status checks
+BUSY_PROBE_TIMEOUT = 15  # the same while transfers are moving data (a full link slows the check)
 PROBE_INTERVAL = 5
 RETRY_INTERVAL = 10
 
@@ -65,6 +66,11 @@ class Connection(QObject):
         self.retrying = False
         self.reachable = True
         self.latency_ms: int | None = None
+        # The last check got no answer in time, but transfers are still moving data:
+        # the server is reachable, just busy.
+        self.busy = False
+        # Set by the transfer manager: True while a transfer moved data in the last seconds.
+        self.data_flowing = lambda: False
         self.last_check: float | None = None
         self._attempt = 0
         self._probing = False
@@ -176,6 +182,7 @@ class Connection(QObject):
             if keychain_ms > 300:
                 applog.log.info(f"Reading the password from the keyring took {keychain_ms} ms")
             self.latency_ms, self.reachable, self.last_check = latency, True, time.time()
+            self.busy = False
             self.error, self.retrying = "", False
             self._set_state(CONNECTED)
             total = int((time.monotonic() - start) * 1000)
@@ -241,6 +248,17 @@ class Connection(QObject):
             self._probing = False
             if not self.is_connected:
                 return
+            if ms is None and self.data_flowing():
+                # No answer in time, but data is still flowing: busy, not offline.
+                if not self.busy:
+                    applog.log.info(f"Status check got no answer within {BUSY_PROBE_TIMEOUT} s, but transfers "
+                                    "are still moving data: the server is busy, not offline")
+                if not self.reachable:
+                    applog.log.info("Server is reachable again (transfers are moving data)")
+                self.busy, self.reachable, self.latency_ms, self.last_check = True, True, None, time.time()
+                self.health_changed.emit()
+                return
+            self.busy = False
             ok = ms is not None
             if ok != self.reachable:
                 if ok:
@@ -252,9 +270,11 @@ class Connection(QObject):
             if not ok:
                 self.server_unreachable.emit()
 
+        timeout = BUSY_PROBE_TIMEOUT if self.data_flowing() else PROBE_TIMEOUT
+
         def probe_and_maybe_vpn():
-            ms = self.probe()
-            if ms is None:
+            ms = self.probe(timeout)
+            if ms is None and not self.data_flowing():
                 # Maybe the server is only reachable through the VPN (e.g. another VPN client went away).
                 server = self.server
                 port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)

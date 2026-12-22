@@ -208,11 +208,6 @@ struct ConnectionStatusPill: View {
         .popover(isPresented: $showDetails, arrowEdge: .bottom) { details }
     }
 
-    /// " · ↓ 4,20 MB/s ↑ 1,10 MB/s": always shown while connected (0,00 B/s when idle).
-    private var speeds: String {
-        return " · ↓ \(Fmt.speedFixed(transfers.downloadSpeed))  ↑ \(Fmt.speedFixed(transfers.uploadSpeed))"
-    }
-
     private var unreachable: Bool {
         app.isConnected && (!app.serverReachable || transfers.waitingForConnection)
     }
@@ -233,8 +228,7 @@ struct ConnectionStatusPill: View {
         if unreachable { return "\(host) · offline" }
         switch app.connection {
         case .connected:
-            if let ms = app.latencyMs { return "\(host) · \(ms) ms" + speeds }
-            return "\(host) · connected" + speeds
+            return "\(host) · online"
         case .connecting: return "Connecting to \(host)…"
         case .failed: return "\(host) · not connected"
         case .notConfigured: return "No server"
@@ -254,7 +248,7 @@ struct ConnectionStatusPill: View {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
                 row("Server", app.settings.isComplete ? app.settings.url : "—")
                 row("User", app.settings.username.isEmpty ? "—" : app.settings.username)
-                row("Response time", app.latencyMs.map { "\($0) ms" } ?? "—")
+                row("Response time", app.serverBusy ? "slow (busy with transfers)" : app.latencyMs.map { "\($0) ms" } ?? "—")
                 row("Download speed", Fmt.speedFixed(transfers.downloadSpeed))
                 row("Upload speed", Fmt.speedFixed(transfers.uploadSpeed))
                 row("Last checked", app.lastHealthCheck.map { Self.relative.localizedString(for: $0, relativeTo: Date()) } ?? "—")
@@ -262,7 +256,7 @@ struct ConnectionStatusPill: View {
                 if case .failed(let msg) = app.connection { row("Error", msg) }
             }
             .font(.callout)
-            Text("Checked every 5 seconds; no answer within 6 seconds counts as offline.")
+            Text("Checked every 5 seconds; no answer within 6 seconds counts as offline, unless transfers are still moving data (then the server is busy, not offline).")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Reconnect") {

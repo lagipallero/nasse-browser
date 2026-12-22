@@ -139,6 +139,7 @@ class TransferManager(QObject):
         self._monitor.timeout.connect(self._check_connection)
         self._monitor_busy = False
         conn.server_unreachable.connect(self._pause_stalled)
+        conn.data_flowing = self.moving_data
 
     # ---------------------------------------------------------------- totals
 
@@ -352,6 +353,12 @@ class TransferManager(QObject):
         t.status, t.error, t.speed, t.eta = WAITING, message, 0.0, None
         self._changed(t)
         self._start_monitor()
+
+    def moving_data(self) -> bool:
+        """True while some transfer received or sent data in the last few seconds: the server is
+        clearly reachable, even if a status check is slow because the link is busy."""
+        now = time.monotonic()
+        return any(t.running and t.status != WAITING and now - t.last_progress < 8 for t in self.transfers)
 
     def _pause_stalled(self) -> None:
         """The server stopped answering: transfers that also stopped moving data wait for the

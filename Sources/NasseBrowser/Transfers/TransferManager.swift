@@ -572,6 +572,12 @@ final class TransferManager: ObservableObject {
         waitingForConnection = transfers.contains { $0.status == .waiting }
     }
 
+    /// True while some transfer received or sent data in the last few seconds: the server is
+    /// clearly reachable, even if a status check is slow because the link is busy.
+    var movingData: Bool {
+        transfers.contains { $0.isRunning && $0.status != .waiting && Date().timeIntervalSince($0.lastProgress) < 8 }
+    }
+
     private func recomputeTotals() {
         activeCount = transfers.filter(\.isActive).count
         let running = transfers.filter(\.isRunning)

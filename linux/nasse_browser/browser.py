@@ -405,8 +405,7 @@ class BrowserWindow(QMainWindow):
         elif c.vpn.problem and c.state != FAILED:
             color, text = "#d97706", f"{host} · VPN: {c.vpn.state_text()}"
         elif c.state == CONNECTED:
-            color, text = "#16a34a", f"{host} · {c.latency_ms} ms" if c.latency_ms is not None else f"{host} · connected"
-            text += f" · ↓ {fmt_speed_fixed(self.tm.download_speed)}  ↑ {fmt_speed_fixed(self.tm.upload_speed)}"
+            color, text = "#16a34a", f"{host} · online"
         elif c.state == CONNECTING:
             color, text = "#eab308", f"Connecting to {host}…"
         elif c.state == FAILED:
@@ -444,12 +443,14 @@ class BrowserWindow(QMainWindow):
             state = "Server not responding (offline)"
         rows = [state, f"Server: {c.server.url if c.server.is_complete else '—'}",
                 f"User: {c.server.username or '—'}",
+                "Response time: slow (busy with transfers)" if c.busy else
                 f"Response time: {c.latency_ms} ms" if c.latency_ms is not None else "Response time: —",
                 f"Download speed: {fmt_speed_fixed(self.tm.download_speed)}",
                 f"Upload speed: {fmt_speed_fixed(self.tm.upload_speed)}",
                 f"Last checked: {int(time.time() - c.last_check)} s ago" if c.last_check else "Last checked: —",
                 f"rclone: {c.daemon.version or '—'}",
-                f"Checked every {PROBE_INTERVAL} s; no answer within {PROBE_TIMEOUT} s counts as offline."]
+                f"Checked every {PROBE_INTERVAL} s; no answer within {PROBE_TIMEOUT} s counts as offline,",
+                "unless transfers are still moving data (then the server is busy, not offline)."]
         if c.state == FAILED:
             rows.insert(1, f"Error: {c.error}")
         for r in rows:

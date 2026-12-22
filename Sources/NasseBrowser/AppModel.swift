@@ -134,6 +134,9 @@ final class AppModel: ObservableObject {
 
     // Live server status, checked every few seconds while connected.
     @Published private(set) var serverReachable = true
+    /// The last status check was slow or unanswered, but transfers are still moving data:
+    /// the server is reachable, just busy (a full link delays the check).
+    @Published private(set) var serverBusy = false
     @Published private(set) var latencyMs: Int?
     @Published private(set) var lastHealthCheck: Date?
     private var healthTask: Task<Void, Never>?
@@ -271,6 +274,7 @@ final class AppModel: ObservableObject {
             guard attempt == connectAttempt else { return }
             latencyMs = Int(Date().timeIntervalSince(t0) * 1000)
             serverReachable = true
+            serverBusy = false
             lastHealthCheck = Date()
             connection = .connected
             connectionID += 1
@@ -337,6 +341,8 @@ final class AppModel: ObservableObject {
 
     /// How long the server gets to answer a status check before it counts as offline.
     nonisolated static let probeTimeout: TimeInterval = 6
+    /// The same while transfers are moving data: a full link can make the check slow.
+    nonisolated static let busyProbeTimeout: TimeInterval = 15
     private static let probeInterval: UInt64 = 5
 
     /// Lists the server root and returns the response time in ms, or nil if it failed or didn't
@@ -367,8 +373,25 @@ final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.probeInterval * 1_000_000_000)
                 guard let self, !Task.isCancelled, self.isConnected else { continue }
-                let ms = await self.probeServer()
+                let busy = TransferManager.shared.movingData
+                let ms = await self.probeServer(timeout: busy ? Self.busyProbeTimeout : Self.probeTimeout)
                 guard !Task.isCancelled, self.isConnected else { continue }
+                if ms == nil && TransferManager.shared.movingData {
+                    // No answer in time, but data is still flowing: busy, not offline.
+                    if !self.serverBusy {
+                        AppLog.shared.add(.info, .app, "Status check got no answer within \(Int(Self.busyProbeTimeout)) s, "
+                                          + "but transfers are still moving data: the server is busy, not offline")
+                    }
+                    if !self.serverReachable {
+                        AppLog.shared.add(.info, .app, "Server is reachable again (transfers are moving data)")
+                    }
+                    self.serverBusy = true
+                    self.serverReachable = true
+                    self.latencyMs = nil
+                    self.lastHealthCheck = Date()
+                    continue
+                }
+                self.serverBusy = false
                 let ok = ms != nil
                 if ok != self.serverReachable {
                     AppLog.shared.add(ok ? .info : .warning, .app,
