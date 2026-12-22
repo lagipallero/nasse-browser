@@ -113,7 +113,10 @@ class RcloneDaemon:
     @staticmethod
     def find_binary() -> str | None:
         here = Path(__file__).resolve().parent
-        candidates = [here / "bin" / "rclone", here.parent / "bin" / "rclone"]
+        candidates = []
+        if os.environ.get("NASSE_RCLONE"):          # set by the launcher: the installer's own copy
+            candidates.append(Path(os.environ["NASSE_RCLONE"]))
+        candidates += [here / "bin" / "rclone", here.parent / "bin" / "rclone"]
         found = shutil.which("rclone")
         if found:
             candidates.append(Path(found))

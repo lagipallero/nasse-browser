@@ -8,7 +8,7 @@ other desktops, on X11 and Wayland.
 
 Requirements:
 - Python 3.9 or newer.
-- rclone. Version 1.70 or newer is needed for streaming to a media player and resumable downloads.
+- rclone 1.70 or newer. **The installer downloads it if it's missing or too old** (see below).
 - Qt 6 for Python (PySide6). The installer fetches it if your distribution doesn't provide it.
 
 ```sh
@@ -21,6 +21,13 @@ The installer works for your user only and needs no root. It uses your distribut
 newer. Otherwise it creates a private Python environment and downloads PySide6 (about 200 MB, once).
 It adds **nasse-browser** to your applications menu and a `nasse-browser` command in `~/.local/bin`.
 
+**rclone:** if rclone isn't installed, or is older than 1.70 (Debian 12 ships 1.60, for example), the installer
+downloads the official build from rclone.org for your processor (64-bit Intel/AMD, ARM64, 32-bit ARM or 32-bit
+Intel). It checks the download against rclone's published SHA-256 checksum and makes sure it runs, then keeps it
+in `~/.local/share/nasse-browser/bin/`. Only nasse-browser uses that copy; any rclone your system has is left alone.
+To fetch the latest rclone later, run `./install.sh --update-rclone`. To use only your package manager's rclone,
+run `./install.sh --no-rclone-download`.
+
 To install the dependencies with your package manager:
 
 | | rclone | Qt (optional) | keyring tool (optional) | X11 library Qt needs |
@@ -29,7 +36,7 @@ To install the dependencies with your package manager:
 | Fedora | `sudo dnf install rclone` | `python3-pyside6` | `libsecret` | `xcb-util-cursor` |
 | Arch | `sudo pacman -S rclone` | `pyside6` | `libsecret` | `xcb-util-cursor` |
 
-Distribution rclone packages can be old. To get the latest version: `sudo -v; curl https://rclone.org/install.sh | sudo bash`.
+You don't need to install rclone yourself; the table is for people who prefer their package manager's version.
 
 To run it without installing: `python3 -m nasse_browser` in this folder (with PySide6 installed).
 
@@ -95,6 +102,6 @@ automatically even if the app crashes.
 ## Troubleshooting
 
 - **"Could not load the Qt platform plugin xcb":** install `libxcb-cursor0` (Debian/Ubuntu) or `xcb-util-cursor` (Fedora/Arch).
-- **"rclone was not found":** install rclone (see above) or put the binary in `~/.local/bin`.
-- **"This rclone can't stream":** your rclone is older than 1.70. Downloads still work, but without byte-level resume.
+- **"rclone was not found":** run `./install.sh --update-rclone`, or install rclone with your package manager.
+- **"This rclone can't stream":** the rclone in use is older than 1.70. Run `./install.sh --update-rclone`.
 - Start it from a terminal (`nasse-browser`) to see any error output.
