@@ -1,0 +1,1111 @@
+"""The main browser window: folder tree, toolbar with live status, quick search, file actions."""
+from __future__ import annotations
+
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QPainter, \
+    QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QStyle, QToolBar, QToolButton, QTreeView, QVBoxLayout, QWidget)
+
+from . import applog
+from .connection import CONNECTED, CONNECTING, FAILED, NOT_CONFIGURED, PROBE_INTERVAL, PROBE_TIMEOUT, Connection
+from .icons import theme_icon
+from .model import DATE, KIND, NAME, SIZE, FilterProxy, Node, RemoteModel
+from .rclone import RcError
+from .settings import Settings
+from .transfers import COPY, DOWNLOAD, MOVE, UPLOAD, TransferManager
+from .util import (CACHE_DIR, fmt_bytes, fmt_date, fmt_speed_fixed, rdisplay, rfs, rjoin, rname, rparent,
+                   run_async, rwithin, unique_path)
+
+EXPAND_LIMIT = 500
+
+
+def _dot(color: str) -> QIcon:
+    pm = QPixmap(12, 12)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(1, 1, 10, 10)
+    p.end()
+    return QIcon(pm)
+
+
+class RemoteTree(QTreeView):
+    """Tree with file-manager keys: typing starts the quick search, Enter opens, Delete deletes."""
+    type_to_search = Signal(str)
+    open_requested = Signal()
+    delete_requested = Signal()
+    escape = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.quick_search_enabled = True
+
+    def keyPressEvent(self, e) -> None:
+        if self.state() == QAbstractItemView.EditingState:
+            super().keyPressEvent(e)
+            return
+        key, mods = e.key(), e.modifiers()
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self.open_requested.emit()
+            return
+        if key == Qt.Key_Delete:
+            self.delete_requested.emit()
+            return
+        if key == Qt.Key_Escape:
+            self.escape.emit()
+            return
+        text = e.text()
+        if (self.quick_search_enabled and text and text.isprintable() and not text.isspace()
+                and not mods & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)):
+            self.type_to_search.emit(text)
+            return
+        super().keyPressEvent(e)
+
+
+class BrowserWindow(QMainWindow):
+    show_transfers = Signal()
+    show_log = Signal()
+    show_settings = Signal()
+    deep_search = Signal(str)
+
+    def __init__(self, conn: Connection, settings: Settings, transfers: TransferManager) -> None:
+        super().__init__()
+        self.conn, self.settings, self.tm = conn, settings, transfers
+        self.setWindowTitle("nasse-browser")
+        self.resize(1000, 640)
+
+        self.model = RemoteModel(conn)
+        self.proxy = FilterProxy(self.model)
+        self.proxy.set_patterns(settings.hide_patterns())
+        self._expanded_before_search: list[str] | None = None
+        self._expand_generation = 0
+
+        self._build_tree()
+        self._build_search_bar()
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.search_bar)
+        lay.addWidget(self.tree, 1)
+        self.placeholder = QLabel()
+        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.placeholder.setWordWrap(True)
+        self.placeholder.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.placeholder_buttons = QWidget()
+        pb = QHBoxLayout(self.placeholder_buttons)
+        pb.addStretch()
+        self.try_again = QPushButton("Try Again")
+        self.open_settings_btn = QPushButton("Settings…")
+        pb.addWidget(self.try_again)
+        pb.addWidget(self.open_settings_btn)
+        pb.addStretch()
+        lay.addWidget(self.placeholder, 1)
+        lay.addWidget(self.placeholder_buttons)
+        lay.addSpacing(24)
+        self.setCentralWidget(central)
+
+        self._build_actions()
+        self._build_menus()
+        self._build_toolbar()
+        self._build_status_bar()
+
+        self.try_again.clicked.connect(lambda: conn.connect())
+        self.open_settings_btn.clicked.connect(self.show_settings)
+        conn.state_changed.connect(self._on_state)
+        conn.health_changed.connect(self._update_pill)
+        conn.health_changed.connect(self._update_status)
+        conn.connected.connect(self._on_connected)
+        transfers.totals_changed.connect(self._update_transfer_summary)
+        transfers.totals_changed.connect(self._update_status)
+        transfers.connection_restored.connect(self.refresh_all)
+        settings.changed.connect(self._on_setting)
+        self._on_state(conn.state)
+
+    # ================================================================ construction
+
+    def _build_tree(self) -> None:
+        t = RemoteTree()
+        t.setModel(self.proxy)
+        t.setSortingEnabled(True)
+        t.sortByColumn(NAME, Qt.AscendingOrder)
+        t.setAlternatingRowColors(True)
+        t.setUniformRowHeights(True)
+        t.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        t.setSelectionBehavior(QAbstractItemView.SelectRows)
+        t.setDragDropMode(QAbstractItemView.DragDrop)
+        t.setDefaultDropAction(Qt.MoveAction)
+        t.setDropIndicatorShown(True)
+        t.setAutoExpandDelay(700)    # hover over a folder while dragging to open it
+        t.setEditTriggers(QAbstractItemView.EditKeyPressed | QAbstractItemView.SelectedClicked)
+        t.setContextMenuPolicy(Qt.CustomContextMenu)
+        t.setIconSize(QSize(18, 18))
+        h = t.header()
+        h.setStretchLastSection(False)
+        h.setSectionResizeMode(NAME, QHeaderView.Stretch)
+        for col, width in ((DATE, 170), (SIZE, 90), (KIND, 150)):
+            h.setSectionResizeMode(col, QHeaderView.Interactive)
+            t.setColumnWidth(col, width)
+        t.quick_search_enabled = self.settings.get("quick_search")
+
+        t.customContextMenuRequested.connect(self._context_menu)
+        t.doubleClicked.connect(self._double_clicked)
+        t.type_to_search.connect(self.begin_quick_search)
+        t.open_requested.connect(self.open_selection)
+        t.delete_requested.connect(self.delete_selection)
+        t.escape.connect(self.end_quick_search)
+        t.selectionModel().selectionChanged.connect(lambda *_: self._update_status())
+        self.model.rename_requested.connect(self.rename)
+        self.model.drop_remote.connect(self.transfer_remote)
+        self.model.drop_local.connect(self.upload)
+        self.model.load_failed.connect(lambda node, msg: self._show_error_text(msg))
+        self.model.loading_changed.connect(lambda busy: self.busy.setVisible(busy))
+        self.model.rowsInserted.connect(lambda *_: self._update_status())
+        self.tree = t
+
+    def _build_search_bar(self) -> None:
+        bar = QWidget()
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(8, 6, 8, 6)
+        icon = QLabel()
+        icon.setPixmap(theme_icon("edit-find", QStyle.SP_FileDialogContentsView).pixmap(16, 16))
+        self.search_field = QLineEdit()
+        self.search_field.setPlaceholderText("Filter by name · Enter: Deep Search the whole NAS · Esc: close")
+        self.search_field.setClearButtonEnabled(True)
+        close = QToolButton()
+        close.setIcon(theme_icon("window-close", QStyle.SP_TitleBarCloseButton))
+        close.setAutoRaise(True)
+        close.setToolTip("Close (Esc)")
+        lay.addWidget(icon)
+        lay.addWidget(self.search_field, 1)
+        lay.addWidget(close)
+        bar.hide()
+        self.search_field.textChanged.connect(self._apply_quick_search)
+        self.search_field.returnPressed.connect(
+            lambda: self.search_field.text().strip() and self.deep_search.emit(self.search_field.text().strip()))
+        close.clicked.connect(self.end_quick_search)
+        self.search_field.installEventFilter(self)
+        self.search_bar = bar
+
+    def eventFilter(self, obj, e) -> bool:
+        if obj is self.search_field and e.type() == e.Type.KeyPress:
+            if e.key() == Qt.Key_Escape:
+                self.end_quick_search()
+                return True
+            if e.key() == Qt.Key_Down:
+                self._focus_first_match()
+                return True
+        return super().eventFilter(obj, e)
+
+    def _act(self, text: str, slot, shortcut=None, icon: QIcon | None = None) -> QAction:
+        a = QAction(text, self)
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+            a.setShortcutContext(Qt.WindowShortcut)
+        if icon is not None:
+            a.setIcon(icon)
+        a.triggered.connect(lambda *_: slot())
+        return a
+
+    def _build_actions(self) -> None:
+        self.a_new_folder = self._act("New Folder", self.new_folder, "Ctrl+Shift+N",
+                                      theme_icon("folder-new", QStyle.SP_FileDialogNewFolder))
+        self.a_upload = self._act("Upload Files…", lambda: self.choose_and_upload(False), "Ctrl+U",
+                                  theme_icon("document-send", QStyle.SP_ArrowUp))
+        self.a_upload_dir = self._act("Upload Folder…", lambda: self.choose_and_upload(True), "Ctrl+Shift+U")
+        self.a_download = self._act("Download", self.download_selection, "Ctrl+D",
+                                    theme_icon("document-save", QStyle.SP_ArrowDown))
+        self.a_download_to = self._act("Download To…", self.download_selection_to, "Ctrl+Shift+D")
+        self.a_open_player = self._act("Open in Media Player", lambda: self.open_in_player(self.selected()),
+                                       "Ctrl+Return", theme_icon("media-playback-start", QStyle.SP_MediaPlay))
+        self.a_open_default = self._act("Open with Default App", lambda: self.open_with_default(self.selected()))
+        self.a_rename = self._act("Rename", self.begin_rename, "F2")
+        self.a_delete = self._act("Delete…", self.delete_selection, None,
+                                  theme_icon("edit-delete", QStyle.SP_TrashIcon))
+        self.a_quit = self._act("Quit", lambda: self.close_app(), "Ctrl+Q")
+        self.a_settings = self._act("Settings…", self.show_settings.emit, "Ctrl+,",
+                                    theme_icon("preferences-system", QStyle.SP_FileDialogDetailedView))
+        self.a_quick = self._act("Quick Search", lambda: self.begin_quick_search(""), "Ctrl+F")
+        self.a_deep = self._act("Deep Search…", lambda: self.deep_search.emit(self.search_field.text().strip()),
+                                "Ctrl+Shift+F", theme_icon("system-search", QStyle.SP_FileDialogContentsView))
+        self.a_refresh = self._act("Refresh", self.refresh_all, QKeySequence.Refresh,
+                                   theme_icon("view-refresh", QStyle.SP_BrowserReload))
+        self.a_expand_all = self._act("Expand All Folders", lambda: self.expand_tree(None))
+        self.a_collapse_all = self._act("Collapse All Folders", lambda: self.collapse_tree(None))
+        self.a_transfers = self._act("Transfers", self.show_transfers.emit, "Ctrl+Shift+T",
+                                     theme_icon("network-transmit-receive", QStyle.SP_DriveNetIcon))
+        self.a_log = self._act("Log", self.show_log.emit, "Ctrl+Shift+L")
+        self.close_app = self.close
+
+    def _build_menus(self) -> None:
+        mb = self.menuBar()
+        m = mb.addMenu("&File")
+        for a in (self.a_new_folder, self.a_upload, self.a_upload_dir, None, self.a_download, self.a_download_to,
+                  None, self.a_open_player, self.a_open_default, None, self.a_rename, self.a_delete, None, self.a_quit):
+            m.addSeparator() if a is None else m.addAction(a)
+        e = mb.addMenu("&Edit")
+        e.addAction(self.a_settings)
+        v = mb.addMenu("&View")
+        for a in (self.a_quick, self.a_deep, None, self.a_refresh, None, self.a_expand_all, self.a_collapse_all):
+            v.addSeparator() if a is None else v.addAction(a)
+        w = mb.addMenu("&Window")
+        w.addAction(self.a_transfers)
+        w.addAction(self.a_log)
+
+    def _build_toolbar(self) -> None:
+        tb = QToolBar("Main")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(20, 20))
+        tb.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.addToolBar(tb)
+
+        self.pill = QToolButton()
+        self.pill.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.pill.setPopupMode(QToolButton.InstantPopup)
+        self.pill.setToolTip("Server connection: click for details")
+        self.pill_menu = QMenu(self.pill)
+        self.pill_menu.aboutToShow.connect(self._fill_pill_menu)
+        self.pill.setMenu(self.pill_menu)
+        tb.addWidget(self.pill)
+        tb.addSeparator()
+        tb.addAction(self.a_refresh)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        tb.addAction(self.a_deep)
+        self.toolbar = tb
+        tb.addAction(self.a_new_folder)
+        tb.addAction(self.a_delete)
+        tb.addAction(self.a_transfers)
+        self.a_deep.setToolTip("Deep Search the whole NAS (Ctrl+Shift+F). To filter the list, just start typing.")
+
+    def _build_status_bar(self) -> None:
+        sb = self.statusBar()
+        self.status_label = QLabel()
+        self.status_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.busy = QProgressBar()
+        self.busy.setRange(0, 0)
+        self.busy.setMaximumWidth(80)
+        self.busy.setMaximumHeight(10)
+        self.busy.setTextVisible(False)
+        self.busy.hide()
+        self.read_only_label = QLabel("🔒 Read-only")
+        self.read_only_label.setStyleSheet("color: #d97706;")
+        self.read_only_label.setToolTip("Read-only mode: every change to the server asks for confirmation")
+        self.transfer_button = QPushButton()
+        self.transfer_button.setFlat(True)
+        self.transfer_button.clicked.connect(self.show_transfers)
+        sb.addWidget(self.busy)
+        sb.addWidget(self.status_label, 1)
+        sb.addPermanentWidget(self.read_only_label)
+        sb.addPermanentWidget(self.transfer_button)
+        self.read_only_label.setVisible(self.settings.get("read_only"))
+        self.transfer_button.hide()
+
+    # ================================================================ connection state
+
+    def _on_state(self, state: str) -> None:
+        connected = state == CONNECTED
+        self.tree.setVisible(connected)
+        self.placeholder.setVisible(state in (FAILED, NOT_CONFIGURED))
+        self.placeholder_buttons.setVisible(state in (FAILED, NOT_CONFIGURED))
+        self.try_again.setVisible(state == FAILED)
+        if state == FAILED:
+            note = "\n\nTrying again automatically…" if self.conn.retrying else ""
+            self.placeholder.setText(f"<b>Can’t Connect</b><br><br>{self.conn.error}{note}".replace("\n", "<br>"))
+        elif state == NOT_CONFIGURED:
+            self.placeholder.setText("<b>No Server Configured</b><br><br>Enter your NAS address and login in Settings.")
+        if not connected:
+            self.model.reset()
+        for a in (self.a_new_folder, self.a_upload, self.a_upload_dir, self.a_refresh, self.a_quick, self.a_deep,
+                  self.a_expand_all, self.a_collapse_all):
+            a.setEnabled(connected)
+        self.setWindowTitle(f"nasse-browser — {self.conn.server.display_name}" if self.conn.server.is_complete
+                            else "nasse-browser")
+        self._update_pill()
+        self._update_status()
+
+    def _on_connected(self) -> None:
+        self.model.reset()
+        self.status_label.setStyleSheet("")
+        self.model.load(self.model.root)
+
+    def _update_pill(self) -> None:
+        c = self.conn
+        host = c.server.display_name
+        offline = c.is_connected and (not c.reachable or self.tm.waiting_for_connection)
+        if offline:
+            color, text = "#dc2626", f"{host} · offline"
+        elif c.state == CONNECTED:
+            color, text = "#16a34a", f"{host} · {c.latency_ms} ms" if c.latency_ms is not None else f"{host} · connected"
+        elif c.state == CONNECTING:
+            color, text = "#eab308", f"Connecting to {host}…"
+        elif c.state == FAILED:
+            color, text = "#dc2626", f"{host} · not connected"
+        else:
+            color, text = "#9ca3af", "No server"
+        self.pill.setIcon(_dot(color))
+        self.pill.setText(text)
+
+    def _fill_pill_menu(self) -> None:
+        c, m = self.conn, self.pill_menu
+        m.clear()
+        offline = c.is_connected and not c.reachable
+        state = {CONNECTED: "Connected", CONNECTING: "Connecting…", FAILED: "Not connected",
+                 NOT_CONFIGURED: "No server configured"}[c.state]
+        if offline:
+            state = "Server not responding (offline)"
+        rows = [state, f"Server: {c.server.url if c.server.is_complete else '—'}",
+                f"User: {c.server.username or '—'}",
+                f"Response time: {c.latency_ms} ms" if c.latency_ms is not None else "Response time: —",
+                f"Last checked: {int(time.time() - c.last_check)} s ago" if c.last_check else "Last checked: —",
+                f"rclone: {c.daemon.version or '—'}",
+                f"Checked every {PROBE_INTERVAL} s; no answer within {PROBE_TIMEOUT} s counts as offline."]
+        if c.state == FAILED:
+            rows.insert(1, f"Error: {c.error}")
+        for r in rows:
+            a = m.addAction(r)
+            a.setEnabled(False)
+        m.addSeparator()
+        m.addAction("Reconnect", lambda: c.connect()).setEnabled(c.server.is_complete and c.state != CONNECTING)
+        m.addAction("Settings…", self.show_settings.emit)
+
+    def _update_transfer_summary(self) -> None:
+        n = self.tm.active_count
+        self.transfer_button.setVisible(n > 0)
+        if self.tm.waiting_for_connection:
+            self.transfer_button.setText("Transfers waiting for the connection")
+        elif n:
+            self.transfer_button.setText(f"{n} transfer{'s' if n != 1 else ''} · {fmt_speed_fixed(self.tm.total_speed)}")
+        self.a_transfers.setText(f"Transfers ({n})" if n else "Transfers")
+        self._update_pill()
+
+    def _on_setting(self, key: str) -> None:
+        if key in ("hide_enabled", "hide_patterns"):
+            self.proxy.set_patterns(self.settings.hide_patterns())
+        elif key == "quick_search":
+            on = self.settings.get("quick_search")
+            self.tree.quick_search_enabled = on
+            self.a_quick.setEnabled(on and self.conn.is_connected)
+            button = self.toolbar.widgetForAction(self.a_deep)
+            if button is not None:
+                button.setVisible(on)
+            if not on:
+                self.end_quick_search()
+        elif key == "read_only":
+            self.read_only_label.setVisible(self.settings.get("read_only"))
+        elif key == "server":
+            self._on_state(self.conn.state)
+
+    # ================================================================ selection & status
+
+    def selected(self) -> list[Node]:
+        rows = self.tree.selectionModel().selectedRows(NAME)
+        return [self.proxy.node(i) for i in rows]
+
+    @staticmethod
+    def top_level(nodes: list[Node]) -> list[Node]:
+        dirs = [n.path for n in nodes if n.is_dir]
+        return [n for n in nodes if not any(d != n.path and rwithin(n.path, d) for d in dirs)]
+
+    def target_folder(self) -> Node:
+        sel = self.selected()
+        if len(sel) == 1:
+            return sel[0] if sel[0].is_dir else (sel[0].parent or self.model.root)
+        return self.model.root
+
+    def _show_error_text(self, msg: str) -> None:
+        self.status_label.setText(msg)
+        self.status_label.setStyleSheet("color: #dc2626;")
+
+    def _update_status(self) -> None:
+        self.status_label.setStyleSheet("")
+        if not self.conn.is_connected:
+            self.status_label.setText("")
+            return
+        if self.tm.waiting_for_connection:
+            self.status_label.setText("Connection to the NAS lost. Transfers resume automatically when it’s back.")
+            self.status_label.setStyleSheet("color: #dc2626;")
+            return
+        if not self.conn.reachable:
+            self.status_label.setText("The NAS isn’t answering. Checking again every few seconds…")
+            self.status_label.setStyleSheet("color: #dc2626;")
+            return
+        sel = self.selected()
+        enabled = bool(sel)
+        for a in (self.a_download, self.a_download_to, self.a_delete, self.a_open_default):
+            a.setEnabled(enabled)
+        self.a_open_player.setEnabled(any(not n.is_dir for n in sel))
+        self.a_rename.setEnabled(len(sel) == 1)
+        q = self.proxy.query
+        if q and not sel:
+            n = self._count_matches(QModelIndex())
+            self.status_label.setText(f"{n} match{'es' if n != 1 else ''} for “{self.search_field.text().strip()}” "
+                                      "in opened folders · Enter searches the whole NAS")
+        elif not sel:
+            n = self.proxy.rowCount()
+            self.status_label.setText(f"{n} item{'s' if n != 1 else ''} in {self.conn.server.url}")
+        elif len(sel) == 1:
+            n = sel[0]
+            parts = [n.name]
+            from .icons import kind
+            parts.append(kind(n.name, n.is_dir))
+            if n.is_dir:
+                if n.children is not None:
+                    parts.append(f"{len(n.children)} items")
+            else:
+                parts.append(fmt_bytes(n.size))
+            if n.mtime:
+                parts.append("Modified " + fmt_date(n.mtime))
+            self.status_label.setText("  ·  ".join(parts))
+        else:
+            files = [n for n in sel if not n.is_dir]
+            total = sum(max(0, n.size) for n in files)
+            text = f"{len(sel)} items selected"
+            if files:
+                text += f"  ·  {fmt_bytes(total)} in {len(files)} file{'s' if len(files) != 1 else ''}"
+            self.status_label.setText(text)
+
+    def _count_matches(self, parent: QModelIndex) -> int:
+        n = 0
+        for r in range(self.proxy.rowCount(parent)):
+            idx = self.proxy.index(r, 0, parent)
+            if self.proxy.matches(self.proxy.node(idx)):
+                n += 1
+            n += self._count_matches(idx)
+        return n
+
+    # ================================================================ quick search
+
+    def begin_quick_search(self, text: str) -> None:
+        if not self.settings.get("quick_search") or not self.conn.is_connected:
+            return
+        if not self.search_bar.isVisible():
+            self._expanded_before_search = self._expanded_paths()
+            self.search_bar.show()
+            self.search_field.setText(text)
+        else:
+            self.search_field.setText(self.search_field.text() + text)
+        self.search_field.setFocus()
+        self.search_field.end(False)
+
+    def end_quick_search(self) -> None:
+        if not self.search_bar.isVisible():
+            return
+        self.search_bar.hide()
+        self.search_field.clear()   # → _apply_quick_search("")
+        self.tree.setFocus()
+
+    def _apply_quick_search(self, text: str) -> None:
+        self.proxy.set_query(text)
+        if self.proxy.query:
+            self._expand_matches(QModelIndex())
+        elif self._expanded_before_search is not None:
+            self.tree.collapseAll()
+            for p in self._expanded_before_search:
+                node = self.model.find(p)
+                if node is not None and node.children is not None:
+                    self.tree.expand(self.proxy.index_for(node))
+            if not self.search_bar.isVisible():
+                self._expanded_before_search = None
+        self._update_status()
+
+    def _expand_matches(self, parent: QModelIndex) -> None:
+        """Opens loaded folders that contain matches (not folders that only match by name)."""
+        for r in range(self.proxy.rowCount(parent)):
+            idx = self.proxy.index(r, 0, parent)
+            node = self.proxy.node(idx)
+            if node.is_dir and node.children is not None and self.proxy.rowCount(idx) > 0 \
+                    and not self.proxy.matches(node):
+                self.tree.expand(idx)
+                self._expand_matches(idx)
+
+    def _focus_first_match(self) -> None:
+        self.tree.setFocus()
+        if self.tree.selectionModel().hasSelection():
+            return
+        stack = [QModelIndex()]
+        while stack:
+            parent = stack.pop(0)
+            for r in range(self.proxy.rowCount(parent)):
+                idx = self.proxy.index(r, 0, parent)
+                if not self.proxy.query or self.proxy.matches(self.proxy.node(idx)):
+                    self.tree.setCurrentIndex(idx)
+                    self.tree.scrollTo(idx)
+                    return
+                stack.append(idx)
+
+    def _expanded_paths(self) -> list[str]:
+        out: list[str] = []
+
+        def walk(parent: QModelIndex):
+            for r in range(self.proxy.rowCount(parent)):
+                idx = self.proxy.index(r, 0, parent)
+                if self.tree.isExpanded(idx):
+                    out.append(self.proxy.node(idx).path)
+                    walk(idx)
+
+        walk(QModelIndex())
+        return out
+
+    # ================================================================ loading, refresh, expand
+
+    def refresh(self, path: str) -> None:
+        node = self.model.find(path)
+        if node is not None and node.is_dir and node.children is not None:
+            self.model.load(node)
+
+    def refresh_all(self) -> None:
+        if not self.conn.is_connected:
+            return
+        self.model.load(self.model.root)
+        expanded = set(self._expanded_paths())
+
+        def walk(node: Node):
+            for c in node.children or []:
+                if c.is_dir and c.children is not None:
+                    if c.path in expanded:
+                        self.model.load(c)
+                        walk(c)
+                    else:
+                        self.model.forget_children(c)   # reloads when next opened
+
+        walk(self.model.root)
+
+    def collapse_tree(self, node: Node | None) -> None:
+        self._expand_generation += 1   # stops an expansion in progress
+        if node is None:
+            self.tree.collapseAll()
+            return
+        idx = self.proxy.index_for(node)
+        self.tree.collapse(idx)
+
+        def walk(i: QModelIndex):
+            for r in range(self.proxy.rowCount(i)):
+                c = self.proxy.index(r, 0, i)
+                self.tree.collapse(c)
+                walk(c)
+
+        walk(idx)
+
+    def expand_tree(self, node: Node | None) -> None:
+        """Expands a folder and all folders inside it, listing unopened ones level by level,
+        and stops after EXPAND_LIMIT folders so a huge NAS isn't crawled by accident."""
+        self._expand_generation += 1
+        gen = self._expand_generation
+        state = {"listed": 0}
+
+        def do_level(level: list[Node]):
+            if gen != self._expand_generation or not level:
+                return
+            unloaded = [n for n in level if n.children is None]
+            stopped = False
+            if state["listed"] + len(unloaded) > EXPAND_LIMIT:
+                unloaded = unloaded[:max(0, EXPAND_LIMIT - state["listed"])]
+                stopped = True
+            pending = {"n": len(unloaded)}
+
+            def after_loads():
+                if gen != self._expand_generation:
+                    return
+                state["listed"] += len(unloaded)
+                for n in level:
+                    if not n.is_root and n.children is not None:
+                        self.tree.expand(self.proxy.index_for(n))
+                if stopped:
+                    QMessageBox.information(self, "Expand", f"Stopped after opening {EXPAND_LIMIT} folders. "
+                                            "Expand deeper folders one at a time, or choose Expand again.")
+                    return
+                nxt = []
+                for n in level:
+                    idx = self.proxy.index_for(n) if not n.is_root else QModelIndex()
+                    for r in range(self.proxy.rowCount(idx)):
+                        c = self.proxy.node(self.proxy.index(r, 0, idx))
+                        if c.is_dir:
+                            nxt.append(c)
+                do_level(nxt)
+
+            if not unloaded:
+                after_loads()
+                return
+
+            def one_done(_ok):
+                pending["n"] -= 1
+                if pending["n"] == 0:
+                    after_loads()
+
+            for n in unloaded:
+                self.model.load(n, one_done)
+
+        do_level([node or self.model.root])
+
+    def reveal(self, path: str, activate: bool) -> None:
+        """Opens the folders leading to `path`, then selects and scrolls to it."""
+        if not self.conn.is_connected:
+            return
+        self.end_quick_search()
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            return
+
+        def select(folder: Node, retried: bool = False):
+            item = next((c for c in folder.children or [] if c.name == parts[-1]), None)
+            if item is None and not retried:
+                self.model.load(folder, lambda ok: select(folder, True))
+                return
+            if item is None:
+                return
+            idx = self.proxy.index_for(item)
+            if not idx.isValid():
+                return   # hidden by the name filter
+            self.tree.selectionModel().setCurrentIndex(
+                idx, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+            self.tree.scrollTo(idx, QAbstractItemView.PositionAtCenter)
+            if activate:
+                self.show()
+                self.raise_()
+                self.activateWindow()
+                self.tree.setFocus()
+            elif not self.isVisible():
+                self.show()
+
+        def step(folder: Node, i: int, retried: bool = False):
+            if folder.children is None:
+                self.model.load(folder, lambda ok: step(folder, i, retried))
+                return
+            if i == len(parts) - 1:
+                select(folder)
+                return
+            child = next((c for c in folder.children if c.is_dir and c.name == parts[i]), None)
+            if child is None:
+                if not retried:
+                    self.model.load(folder, lambda ok: step(folder, i, True))
+                return
+
+            def go(_ok=True):
+                self.tree.expand(self.proxy.index_for(child))
+                step(child, i + 1)
+
+            if child.children is None:
+                self.model.load(child, go)
+            else:
+                go()
+
+        step(self.model.root, 0)
+
+    # ================================================================ context menu & opening
+
+    def _context_menu(self, pos) -> None:
+        if not self.conn.is_connected:
+            return
+        idx = self.tree.indexAt(pos)
+        items = self.selected() if idx.isValid() else []
+        m = QMenu(self)
+        if items:
+            if any(not n.is_dir for n in items):
+                if self.settings.get("open_mode") == "player":
+                    m.addAction(self.a_open_player.icon(), "Open in Media Player", lambda: self.open_in_player(items))
+                m.addAction("Open with Default App", lambda: self.open_with_default(items))
+                m.addSeparator()
+            m.addAction(self.a_download.icon(), "Download", lambda: self.download(self.top_level(items)))
+            m.addAction("Download To…", lambda: self.download_to(self.top_level(items)))
+            m.addSeparator()
+            if len(items) == 1 and items[0].is_dir:
+                folder = items[0]
+                m.addAction(f"Expand “{folder.name}” and Subfolders", lambda: self.expand_tree(folder))
+                m.addAction(f"Collapse “{folder.name}” and Subfolders", lambda: self.collapse_tree(folder))
+                m.addSeparator()
+            if len(items) == 1:
+                m.addAction("Rename", self.begin_rename)
+                m.addAction("Copy Server Address", lambda: self.copy_address(items[0]))
+            m.addAction(self.a_delete.icon(), "Delete…" if len(items) == 1 else f"Delete {len(items)} Items…",
+                        lambda: self.delete(self.top_level(items)))
+            m.addSeparator()
+        m.addAction(self.a_new_folder)
+        m.addAction(self.a_upload)
+        m.addAction(self.a_upload_dir)
+        m.addSeparator()
+        m.addAction(self.a_refresh)
+        m.addAction(self.a_expand_all)
+        m.addAction(self.a_collapse_all)
+        m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _double_clicked(self, idx: QModelIndex) -> None:
+        node = self.proxy.node(idx)
+        if not node.is_dir:
+            self._open_file(node)
+        # folders: QTreeView expands/collapses them on double-click itself
+
+    def open_selection(self) -> None:
+        for n in self.selected():
+            if n.is_dir:
+                idx = self.proxy.index_for(n)
+                self.tree.setExpanded(idx, not self.tree.isExpanded(idx))
+        files = [n for n in self.selected() if not n.is_dir]
+        if len(files) == 1:
+            self._open_file(files[0])
+        elif files:
+            self.download(files)
+
+    def _open_file(self, node: Node) -> None:
+        if self.settings.get("open_mode") == "player":
+            self.open_in_player([node])
+        else:
+            self.open_with_default([node])
+
+    def open_in_player(self, nodes: list[Node]) -> None:
+        files = [n for n in nodes if not n.is_dir]
+        if not files:
+            return
+        cmd = self.settings.player_command()
+        if not cmd:
+            QMessageBox.information(self, "No media player found",
+                                    "Install VLC or mpv (e.g. “sudo apt install vlc”), or set a player command in "
+                                    "Settings → Browser. Opening with the default app instead.")
+            self.open_with_default(files)
+            return
+        if not self.conn.streaming_supported:
+            self.open_with_default(files)
+            return
+
+        def work():
+            return [self.conn.stream_url(f.path) for f in files]
+
+        def done(urls):
+            try:
+                subprocess.Popen(cmd + urls, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                applog.log.info(f"Streaming {len(files)} file(s) in {' '.join(cmd)}")
+            except OSError as e:
+                self._error("Could not start the media player", e)
+
+        run_async(work, done, lambda e: self._error("Could not stream", e))
+
+    def open_with_default(self, nodes: list[Node]) -> None:
+        """Downloads to a temporary folder, then opens with the desktop's default app for the type."""
+        for f in [n for n in nodes if not n.is_dir]:
+            directory = CACHE_DIR / "opened" / uuid.uuid4().hex
+            directory.mkdir(parents=True, exist_ok=True)
+            dest = directory / f.name
+            self.tm.start_file_download(
+                f.path, dest, on_finish=lambda ok, d=dest: ok and QDesktopServices.openUrl(QUrl.fromLocalFile(str(d))))
+
+    def copy_address(self, node: Node) -> None:
+        from .util import url_encode_path
+        QGuiApplication.clipboard().setText(self.conn.server.url + "/" + url_encode_path(node.path))
+
+    # ================================================================ downloads & uploads
+
+    def download_selection(self) -> None:
+        self.download(self.top_level(self.selected()))
+
+    def download_selection_to(self) -> None:
+        self.download_to(self.top_level(self.selected()))
+
+    def download_to(self, nodes: list[Node]) -> None:
+        if not nodes:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Download to", str(self.settings.download_folder()))
+        if folder:
+            self.download(nodes, Path(folder))
+
+    def download(self, nodes: list[Node], folder: Path | None = None) -> None:
+        folder = folder or self.settings.download_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        for n in nodes:
+            # A leftover <name>.nassepart from an interrupted download is continued, not duplicated.
+            dest = unique_path(folder, n.name)
+            if n.is_dir:
+                dest.mkdir(parents=True, exist_ok=True)
+                self.tm.start_job(DOWNLOAD, n.name, True, rdisplay(n.path), str(dest), "sync/copy",
+                                  {"srcFs": rfs(n.path), "dstFs": str(dest), "createEmptySrcDirs": True},
+                                  local_path=dest)
+            else:
+                self.tm.start_file_download(n.path, dest)
+
+    def choose_and_upload(self, folders: bool) -> None:
+        if not self.conn.is_connected:
+            return
+        target = self.target_folder()
+        if folders:
+            d = QFileDialog.getExistingDirectory(self, f"Upload a folder to {rdisplay(target.path)}")
+            paths = [d] if d else []
+        else:
+            paths, _ = QFileDialog.getOpenFileNames(self, f"Upload files to {rdisplay(target.path)}")
+        if paths:
+            self.upload(paths, target.path)
+
+    def upload(self, paths: list[str], dir_path: str) -> None:
+        local = [Path(p) for p in paths]
+        names = [p.name for p in local]
+        if not names or not self._confirm_write(
+                f"Upload {self._count(names)} to {self._folder_label(dir_path)}.", names):
+            return
+
+        def go(allowed: set[str]):
+            for p in local:
+                if p.name not in allowed:
+                    continue
+                dest = rjoin(dir_path, p.name)
+                if p.is_dir():
+                    self.tm.start_job(UPLOAD, p.name, True, str(p), rdisplay(dir_path), "sync/copy",
+                                      {"srcFs": str(p), "dstFs": rfs(dest), "createEmptySrcDirs": True,
+                                       "_filter": {"ExcludeRule": [".DS_Store", "._*"]}},
+                                      on_finish=lambda ok: self.refresh(dir_path))
+                else:
+                    self.tm.start_job(UPLOAD, p.name, False, str(p), rdisplay(dir_path), "operations/copyfile",
+                                      {"srcFs": str(p.parent), "srcRemote": p.name, "dstFs": rfs(), "dstRemote": dest},
+                                      on_finish=lambda ok: self.refresh(dir_path))
+
+        self._resolve_conflicts(names, dir_path, go)
+
+    def transfer_remote(self, items: list[tuple[str, bool]], dir_path: str, copy: bool) -> None:
+        """Server-side move/copy (drag & drop inside the browser)."""
+        if any(is_dir and rwithin(dir_path, path) for path, is_dir in items):
+            self.statusBar().showMessage("A folder can’t be moved into itself.", 4000)
+            return
+        items = [(p, d) for p, d in items if rparent(p) != dir_path]
+        if not items:
+            return
+        names = [rname(p) for p, _ in items]
+        if not self._confirm_write(f"{'Copy' if copy else 'Move'} {self._count(names)} to "
+                                   f"{self._folder_label(dir_path)}.", names):
+            return
+
+        def go(allowed: set[str]):
+            for path, is_dir in items:
+                if rname(path) in allowed:
+                    self._move_or_copy(path, is_dir, rjoin(dir_path, rname(path)), copy)
+
+        self._resolve_conflicts(names, dir_path, go)
+
+    def _move_or_copy(self, path: str, is_dir: bool, dest: str, copy: bool) -> None:
+        if is_dir:
+            method = "sync/copy" if copy else "sync/move"
+            params = {"srcFs": rfs(path), "dstFs": rfs(dest), "createEmptySrcDirs": True}
+            if not copy:
+                params["deleteEmptySrcDirs"] = True
+        else:
+            method = "operations/copyfile" if copy else "operations/movefile"
+            params = {"srcFs": rfs(), "srcRemote": path, "dstFs": rfs(), "dstRemote": dest}
+        src_dir, dst_dir = rparent(path), rparent(dest)
+
+        def refresh(_ok):
+            self.refresh(src_dir)
+            if dst_dir != src_dir:
+                self.refresh(dst_dir)
+
+        self.tm.start_job(COPY if copy else MOVE, rname(path), is_dir, rdisplay(path), rdisplay(dest),
+                          method, params, on_finish=refresh)
+
+    # ================================================================ rename, delete, new folder
+
+    def begin_rename(self) -> None:
+        sel = self.tree.selectionModel().selectedRows(NAME)
+        if len(sel) == 1:
+            self.tree.edit(sel[0])
+
+    def rename(self, node: Node, new_name: str) -> None:
+        if "/" in new_name or new_name in (".", ".."):
+            QMessageBox.warning(self, "Invalid name", "Names can’t contain “/”.")
+            return
+        if any(c is not node and c.name == new_name for c in (node.parent.children if node.parent else []) or []):
+            QMessageBox.warning(self, "Name taken", f"The name “{new_name}” is already taken.")
+            return
+        if not self._confirm_write(f"Rename “{node.name}” to “{new_name}”."):
+            return
+        self._move_or_copy(node.path, node.is_dir, rjoin(rparent(node.path), new_name), False)
+
+    def delete_selection(self) -> None:
+        self.delete(self.top_level(self.selected()))
+
+    def delete(self, nodes: list[Node]) -> None:
+        if not nodes or self.conn.client is None:
+            return
+        read_only = self.settings.get("read_only")
+        msg = f"Delete “{nodes[0].name}” from the server?" if len(nodes) == 1 else \
+            f"Delete {len(nodes)} items from the server?"
+        info = "This can’t be undone." + (" Folders are deleted with all their contents."
+                                         if any(n.is_dir for n in nodes) else "")
+        if read_only:
+            msg = "Read-only mode: " + msg[0].lower() + msg[1:]
+            info += "\n\nRead-only mode is on (Settings → Browser)."
+        box = QMessageBox(QMessageBox.Warning, "Delete", msg, parent=self)
+        box.setInformativeText(info)
+        delete_btn = box.addButton("Delete", QMessageBox.DestructiveRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec()
+        if box.clickedButton() is not delete_btn:
+            return
+        client = self.conn.client
+
+        def work():
+            errors = []
+            for n in nodes:
+                try:
+                    if n.is_dir:
+                        client.call("operations/purge", {"fs": rfs(), "remote": n.path})
+                    else:
+                        client.call("operations/deletefile", {"fs": rfs(), "remote": n.path})
+                except RcError as e:
+                    errors.append(f"{n.name}: {e}")
+            return errors
+
+        parents = {rparent(n.path) for n in nodes}
+
+        def done(errors):
+            for p in parents:
+                self.refresh(p)
+            if errors:
+                QMessageBox.warning(self, "Could not delete", "\n".join(errors))
+
+        run_async(work, done, lambda e: self._error("Could not delete", e))
+
+    def new_folder(self) -> None:
+        if not self.conn.is_connected:
+            return
+        self.end_quick_search()
+        parent = self.target_folder()
+
+        def with_children(_ok=True):
+            names = {c.name for c in parent.children or []}
+            name, n = "untitled folder", 2
+            while name in names:
+                name, n = f"untitled folder {n}", n + 1
+            if not self._confirm_write(f"Create a new folder “{name}” in {self._folder_label(parent.path)}."):
+                return
+            path = rjoin(parent.path, name)
+            client = self.conn.client
+
+            def created(_):
+                if not parent.is_root:
+                    self.tree.expand(self.proxy.index_for(parent))
+
+                def select(_ok):
+                    node = self.model.find(path)
+                    if node is not None:
+                        idx = self.proxy.index_for(node)
+                        self.tree.selectionModel().setCurrentIndex(
+                            idx, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+                        self.tree.scrollTo(idx)
+                        self.tree.edit(idx)
+
+                self.model.load(parent, select)
+
+            run_async(lambda: client.call("operations/mkdir", {"fs": rfs(), "remote": path}), created,
+                      lambda e: self._error("Could not create folder", e))
+
+        if parent.children is None:
+            self.model.load(parent, with_children)
+        else:
+            with_children()
+
+    # ================================================================ closing
+
+    def closeEvent(self, e) -> None:
+        """Closing the browser quits the app (after a warning if transfers are running)."""
+        n = self.tm.active_count
+        if n:
+            box = QMessageBox(QMessageBox.Warning, "Quit",
+                              f"{n} transfer{' is' if n == 1 else 's are'} still running.", parent=self)
+            box.setInformativeText("Quitting stops them. Downloads continue from where they stopped when you "
+                                   "download the same file again.")
+            quit_btn = box.addButton("Quit Anyway", QMessageBox.DestructiveRole)
+            cancel = box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(cancel)
+            box.exec()
+            if box.clickedButton() is not quit_btn:
+                e.ignore()
+                return
+        e.accept()
+        from PySide6.QtWidgets import QApplication
+        QApplication.quit()
+
+    # ================================================================ dialogs
+
+    @staticmethod
+    def _count(names: list[str]) -> str:
+        return "1 item" if len(names) == 1 else f"{len(names)} items"
+
+    @staticmethod
+    def _folder_label(dir_path: str) -> str:
+        return "the top folder" if not dir_path else f"“{rdisplay(dir_path)}”"
+
+    def _confirm_write(self, action: str, names: list[str] | None = None) -> bool:
+        """Read-only mode: ask before every change to the server (Cancel is the default)."""
+        if not self.settings.get("read_only"):
+            return True
+        info = action
+        if names:
+            shown = names[:6]
+            info += "\n\n" + "\n".join(f"• {n}" for n in shown)
+            if len(names) > len(shown):
+                info += f"\n• … and {len(names) - len(shown)} more"
+        info += "\n\nRead-only mode is on (Settings → Browser)."
+        box = QMessageBox(QMessageBox.Warning, "Read-only mode",
+                          "Read-only mode: allow this change to the server?", parent=self)
+        box.setInformativeText(info)
+        allow = box.addButton("Allow", QMessageBox.AcceptRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is allow
+
+    def _resolve_conflicts(self, names: list[str], dir_path: str, proceed) -> None:
+        """Asks Replace / Skip / Stop for names that already exist, then calls proceed(allowed)."""
+        node = self.model.find(dir_path)
+        if node is not None and node.children is not None:
+            self._ask_conflicts(names, {c.name for c in node.children}, dir_path, proceed)
+            return
+        client = self.conn.client
+        if client is None:
+            return
+        run_async(lambda: {e.get("Name") for e in client.call("operations/list", {"fs": rfs(), "remote": dir_path},
+                                                              quiet=True).get("list") or []},
+                  lambda existing: self._ask_conflicts(names, existing, dir_path, proceed),
+                  lambda e: self._ask_conflicts(names, set(), dir_path, proceed))
+
+    def _ask_conflicts(self, names: list[str], existing: set[str], dir_path: str, proceed) -> None:
+        conflicts = [n for n in names if n in existing]
+        allowed = {n for n in names if n not in existing}
+        apply_all = None
+        for name in conflicts:
+            choice = apply_all
+            if choice is None:
+                box = QMessageBox(QMessageBox.Question, "Item exists",
+                                  f"An item named “{name}” already exists in {self._folder_label(dir_path)}.",
+                                  parent=self)
+                box.setInformativeText("Replacing it overwrites the existing file. Folders are merged, "
+                                       "replacing files with the same name.")
+                replace = box.addButton("Replace", QMessageBox.DestructiveRole)
+                skip = box.addButton("Skip", QMessageBox.RejectRole)
+                box.addButton("Stop", QMessageBox.NoRole)
+                box.setDefaultButton(skip)
+                cb = None
+                if len(conflicts) > 1:
+                    cb = QCheckBox("Apply to all")
+                    box.setCheckBox(cb)
+                box.exec()
+                clicked = box.clickedButton()
+                choice = "replace" if clicked is replace else "skip" if clicked is skip else "stop"
+                if cb is not None and cb.isChecked():
+                    apply_all = choice
+            if choice == "replace":
+                allowed.add(name)
+            elif choice == "stop":
+                return
+        proceed(allowed)
+
+    def _error(self, title: str, e: Exception) -> None:
+        applog.log.error(f"{title}: {e}")
+        QMessageBox.warning(self, title, str(e))

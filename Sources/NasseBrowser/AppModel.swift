@@ -1,0 +1,411 @@
+import AppKit
+import Foundation
+
+struct ServerSettings: Codable, Equatable {
+    /// Optional friendly name shown in the browser ("Home NAS").
+    var nickname = ""
+    var scheme = "http"
+    var host = ""
+    var port = ""
+    var path = ""
+    var username = ""
+    var vendor = "other"
+    var allowSelfSigned = false
+
+    static let vendors: [(id: String, label: String)] = [
+        ("other", "Generic WebDAV (Synology, QNAP, …)"),
+        ("nextcloud", "Nextcloud"),
+        ("owncloud", "ownCloud"),
+        ("sharepoint", "SharePoint"),
+        ("fastmail", "Fastmail Files"),
+        ("rclone", "rclone serve webdav"),
+    ]
+
+    var isComplete: Bool { !host.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// Lets users paste a full URL like `https://nas.local:5006/dav` into the address field.
+    mutating func normalize() {
+        nickname = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        port = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        path = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.contains("://"), let comps = URLComponents(string: host), let h = comps.host {
+            if let s = comps.scheme?.lowercased(), s == "http" || s == "https" { scheme = s }
+            if let p = comps.port { port = String(p) }
+            if !comps.path.isEmpty && comps.path != "/" { path = comps.path }
+            host = h
+        }
+        while host.hasSuffix("/") { host.removeLast() }
+    }
+
+    var url: String {
+        var s = "\(scheme)://\(host)"
+        if !port.isEmpty { s += ":\(port)" }
+        let p = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !p.isEmpty { s += "/" + p }
+        return s
+    }
+
+    var displayName: String {
+        let nick = nickname.trimmingCharacters(in: .whitespaces)
+        if !nick.isEmpty { return nick }
+        return host.isEmpty ? "No server" : host
+    }
+
+    init() {}
+
+    /// Tolerant decoding: settings saved by older versions may lack newer fields.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nickname = try c.decodeIfPresent(String.self, forKey: .nickname) ?? ""
+        scheme = try c.decodeIfPresent(String.self, forKey: .scheme) ?? "http"
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        port = try c.decodeIfPresent(String.self, forKey: .port) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        vendor = try c.decodeIfPresent(String.self, forKey: .vendor) ?? "other"
+        allowSelfSigned = try c.decodeIfPresent(Bool.self, forKey: .allowSelfSigned) ?? false
+    }
+}
+
+enum PrefKey {
+    static let server = "serverSettings"
+    static let downloadFolder = "downloadFolder"
+    static let transfers = "concurrentTransfers"
+    static let autoShowTransfers = "autoShowTransfers"
+    static let autoRemoveCompleted = "autoRemoveCompleted"
+    static let hideEnabled = "hideFilteredItems"
+    static let hidePatterns = "hidePatterns"
+    static let hideMoves = "hideMoveOperations"
+    static let searchEnabled = "searchEnabled"
+    static let readOnly = "readOnlyMode"
+    static let openWith = "openWithApp"            // "" = VLC, "default" = system default app, else an app path
+    static let deepSearchFolders = "deepSearchFolders"
+    static let deepSearchFiles = "deepSearchFiles"
+
+    static func registerDefaults() {
+        UserDefaults.standard.register(defaults: [
+            transfers: 4,
+            autoShowTransfers: true,
+            autoRemoveCompleted: false,
+            hideEnabled: true,
+            hidePatterns: NameFilter.defaultPatterns,
+            hideMoves: false,
+            searchEnabled: true,
+            readOnly: false,
+            openWith: "",
+            deepSearchFolders: true,
+            deepSearchFiles: true,
+        ])
+    }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    static let shared = AppModel()
+
+    enum Connection: Equatable {
+        case notConfigured
+        case connecting
+        case connected
+        case failed(String)
+    }
+
+    @Published private(set) var settings: ServerSettings
+    @Published private(set) var connection: Connection = .notConfigured
+    /// Incremented after each successful (re)connect so the browser knows to reload.
+    @Published private(set) var connectionID = 0
+    @Published private(set) var rcloneVersion = ""
+
+    // Live server status, checked every few seconds while connected.
+    @Published private(set) var serverReachable = true
+    @Published private(set) var latencyMs: Int?
+    @Published private(set) var lastHealthCheck: Date?
+    private var healthTask: Task<Void, Never>?
+
+    let daemon = RcloneDaemon()
+    private var connectAttempt = 0
+    /// Local read-only HTTP server (rclone `serve http`) used for streaming to VLC and resumable downloads.
+    private var streamServer: Task<URL, Error>?
+
+    var client: RcClient? { daemon.client }
+    var isConnected: Bool { connection == .connected }
+
+    private init() {
+        PrefKey.registerDefaults()
+        if let data = UserDefaults.standard.data(forKey: PrefKey.server),
+           let s = try? JSONDecoder().decode(ServerSettings.self, from: data) {
+            settings = s
+        } else {
+            settings = ServerSettings()
+        }
+        daemon.onUnexpectedExit = { [weak self] message in
+            self?.streamServer = nil
+            self?.connection = .failed(message)
+            AppLog.shared.add(.error, .rclone, message)
+        }
+    }
+
+    var downloadFolder: URL {
+        if let p = UserDefaults.standard.string(forKey: PrefKey.downloadFolder), !p.isEmpty {
+            return URL(fileURLWithPath: p, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
+    }
+
+    func startup() {
+        if settings.isComplete {
+            connection = .connecting
+            SplashController.shared.show(hideBrowser: true)
+        }
+        Task { await connect() }
+    }
+
+    func save(_ newSettings: ServerSettings, password: String) {
+        var s = newSettings
+        s.normalize()
+        settings = s
+        if let data = try? JSONEncoder().encode(s) {
+            UserDefaults.standard.set(data, forKey: PrefKey.server)
+        }
+        Keychain.savePassword(password)
+        Task { await connect(password: password) }
+    }
+
+    /// How long the first answer from the server may take before connecting counts as failed.
+    nonisolated static let connectTimeout: TimeInterval = 10
+    private static let retryInterval: UInt64 = 10
+    private var retryTask: Task<Void, Never>?
+
+    /// `background`: an automatic retry after a network failure. No splash, no "Connecting…"
+    /// state (the browser keeps showing the error until it works), and failures aren't re-logged.
+    func connect(password: String? = nil, background: Bool = false) async {
+        connectAttempt += 1
+        let attempt = connectAttempt
+        if !background {
+            retryTask?.cancel()
+            retryTask = nil
+        }
+        guard settings.isComplete else {
+            connection = .notConfigured
+            return
+        }
+        healthTask?.cancel()
+        let connectStart = Date()
+        if !background {
+            connection = .connecting
+            AppLog.shared.add(.info, .app, "Connecting to \(settings.url)…")
+            SplashController.shared.show(hideBrowser: false)   // no-op if the launch splash is already up
+        }
+        do {
+            if !daemon.isRunning || daemon.insecure != settings.allowSelfSigned {
+                if daemon.isRunning && TransferManager.shared.activeCount > 0 {
+                    throw RcError(message: "Changing the certificate setting restarts rclone. Wait for active transfers to finish, then connect again.")
+                }
+                try await daemon.start(insecure: settings.allowSelfSigned)
+            }
+            guard let client else { throw RcError(message: "rclone is not running.") }
+
+            if rcloneVersion.isEmpty, let v = try? await client.call("core/version") {
+                rcloneVersion = v["version"] as? String ?? ""
+            }
+            try await applyTransferSettings()
+
+            // The Keychain can take a moment (or wait for the user to allow access):
+            // read it off the main thread so the app stays responsive.
+            let keychainStart = Date()
+            let pass: String
+            if let password {
+                pass = password
+            } else {
+                pass = await Task.detached { Keychain.readPassword() }.value
+                let ms = Int(Date().timeIntervalSince(keychainStart) * 1000)
+                if ms > 300 { AppLog.shared.add(.info, .app, "Reading the password from the Keychain took \(ms) ms") }
+            }
+            var params: [String: Any] = ["url": settings.url, "vendor": settings.vendor]
+            if !settings.username.isEmpty { params["user"] = settings.username }
+            if !pass.isEmpty { params["pass"] = pass }
+
+            // Streaming servers serve the old remote: stop them, they restart on demand.
+            _ = try? await client.call("serve/stopall", quiet: true)
+            streamServer = nil
+            _ = try? await client.call("config/delete", ["name": RemotePath.remoteName], quiet: true)
+            try await client.call("config/create", [
+                "name": RemotePath.remoteName,
+                "type": "webdav",
+                "parameters": params,
+                "opt": ["obscure": true, "nonInteractive": true],
+            ])
+            _ = try? await client.call("fscache/clear")
+
+            // Verify credentials and reachability by listing the root, with a deadline:
+            // over a dropped VPN rclone's own retries could otherwise take minutes.
+            let t0 = Date()
+            try await verifyServer(client, timeout: Self.connectTimeout)
+
+            guard attempt == connectAttempt else { return }
+            latencyMs = Int(Date().timeIntervalSince(t0) * 1000)
+            serverReachable = true
+            lastHealthCheck = Date()
+            connection = .connected
+            connectionID += 1
+            AppLog.shared.add(.info, .app, (background ? "Server is back: connected to " : "Connected to ")
+                              + "\(settings.url) in \(Int(Date().timeIntervalSince(connectStart) * 1000)) ms (rclone \(rcloneVersion), server answered in \(latencyMs ?? 0) ms)")
+            startHealthMonitor()
+        } catch {
+            guard attempt == connectAttempt else { return }
+            let retry = Self.isNetworkProblem(error)
+            connection = .failed(Self.describe(error)
+                                 + (retry ? "\nTrying again automatically every \(Self.retryInterval) seconds." : ""))
+            if !background {
+                AppLog.shared.add(.error, .app, "Connection to \(settings.url) failed: \(error.localizedDescription)"
+                                  + (retry ? " (retrying every \(Self.retryInterval) s)" : ""))
+            }
+            if retry { scheduleRetry() }
+        }
+    }
+
+    /// After a network failure, quietly try again until the server answers (e.g. the VPN comes back).
+    private func scheduleRetry() {
+        retryTask?.cancel()
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.retryInterval * 1_000_000_000)
+            guard let self, !Task.isCancelled, case .failed = self.connection else { return }
+            self.retryTask = nil
+            await self.connect(background: true)
+        }
+    }
+
+    /// Network trouble is worth retrying; a wrong password or address is not.
+    private static func isNetworkProblem(_ error: Error) -> Bool {
+        let m = error.localizedDescription.lowercased()
+        if m.contains("401") || m.contains("403") || m.contains("certificate") { return false }
+        return ["didn't answer", "timeout", "timed out", "dial tcp", "no route", "network is unreachable",
+                "connection refused", "connection reset", "host is down", "no such host", "eof"].contains { m.contains($0) }
+    }
+
+    /// Lists the server root; throws its error, or a timeout error if there's no answer in time.
+    private func verifyServer(_ client: RcClient, timeout: TimeInterval) async throws {
+        let result: Result<Void, Error>? = await withTaskGroup(of: Result<Void, Error>?.self) { group in
+            group.addTask {
+                do {
+                    try await client.call("operations/list", ["fs": RemotePath.rootFs, "remote": ""], quiet: true)
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        guard let result else {
+            throw RcError(message: "The server didn’t answer within \(Int(timeout)) seconds. Check that the NAS is on and reachable (VPN, network).")
+        }
+        try result.get()
+    }
+
+    /// How long the server gets to answer a status check before it counts as offline.
+    nonisolated static let probeTimeout: TimeInterval = 6
+    private static let probeInterval: UInt64 = 5
+
+    /// Lists the server root and returns the response time in ms, or nil if it failed or didn't
+    /// answer within `timeout`. (Without a deadline, rclone's own retries can take minutes
+    /// when a VPN or network silently drops packets.)
+    func probeServer(timeout: TimeInterval = AppModel.probeTimeout) async -> Int? {
+        guard let client else { return nil }
+        let t0 = Date()
+        return await withTaskGroup(of: Int?.self) { group in
+            group.addTask {
+                let ok = (try? await client.call("operations/list", ["fs": RemotePath.rootFs, "remote": ""], quiet: true)) != nil
+                return ok ? Int(Date().timeIntervalSince(t0) * 1000) : nil
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()                     // stops the other one (and the HTTP request)
+            return first
+        }
+    }
+
+    /// Checks the server every few seconds so the status in the browser is live.
+    private func startHealthMonitor() {
+        healthTask?.cancel()
+        healthTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.probeInterval * 1_000_000_000)
+                guard let self, !Task.isCancelled, self.isConnected else { continue }
+                let ms = await self.probeServer()
+                guard !Task.isCancelled, self.isConnected else { continue }
+                let ok = ms != nil
+                if ok != self.serverReachable {
+                    AppLog.shared.add(ok ? .info : .warning, .app,
+                                      ok ? "Server is reachable again (\(ms ?? 0) ms)"
+                                         : "Server is not responding: no answer within \(Int(Self.probeTimeout)) s (\(self.settings.url))")
+                }
+                self.serverReachable = ok
+                self.latencyMs = ms
+                self.lastHealthCheck = Date()
+                if !ok {
+                    NotificationCenter.default.post(name: .nasseServerUnreachable, object: nil)
+                }
+            }
+        }
+    }
+
+    /// An http://127.0.0.1 URL that streams `path` from the NAS through rclone. Supports Range requests
+    /// (seeking, resuming). The URL contains a random secret, so other local users can't guess it.
+    func streamURL(for path: String) async throws -> URL {
+        if streamServer == nil {
+            streamServer = Task { @MainActor in
+                guard let client = self.client else { throw RcError(message: "Not connected.") }
+                let secret = UUID().uuidString.lowercased()
+                let r = try await client.call("serve/start", [
+                    "type": "http",
+                    "fs": RemotePath.rootFs,
+                    "addr": "127.0.0.1:0",
+                    "baseurl": "/" + secret,
+                    "dir_cache_time": "2s",
+                ])
+                guard let addr = r["addr"] as? String, let url = URL(string: "http://\(addr)/\(secret)/") else {
+                    throw RcError(message: "rclone did not start its streaming server.")
+                }
+                return url
+            }
+        }
+        do {
+            let base = try await streamServer!.value
+            return URL(string: RemotePath.urlEncoded(path), relativeTo: base)!.absoluteURL
+        } catch {
+            streamServer = nil
+            throw error
+        }
+    }
+
+    func applyTransferSettings() async throws {
+        guard let client else { return }
+        let n = max(1, min(32, UserDefaults.standard.integer(forKey: PrefKey.transfers)))
+        try await client.call("options/set", ["main": ["Transfers": n]])
+    }
+
+    static func describe(_ error: Error) -> String {
+        let msg = error.localizedDescription
+        if msg.contains("401") || msg.localizedCaseInsensitiveContains("unauthorized") {
+            return "The server rejected the username or password (401 Unauthorized)."
+        }
+        if msg.localizedCaseInsensitiveContains("certificate") {
+            return "TLS certificate problem: \(msg)\nIf your NAS uses a self-signed certificate, enable “Allow self-signed certificates”."
+        }
+        if msg.localizedCaseInsensitiveContains("connection refused") {
+            return "Connection refused. Check the address, port, and that WebDAV is enabled on the NAS.\n\(msg)"
+        }
+        return msg
+    }
+}
