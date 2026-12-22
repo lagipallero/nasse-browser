@@ -406,6 +406,8 @@ class BrowserWindow(QMainWindow):
             color, text = "#d97706", f"{host} · VPN: {c.vpn.state_text()}"
         elif c.state == CONNECTED:
             color, text = "#16a34a", f"{host} · {c.latency_ms} ms" if c.latency_ms is not None else f"{host} · connected"
+            if self.tm.transferring_data:
+                text += f" · ↓ {fmt_speed_fixed(self.tm.download_speed)}  ↑ {fmt_speed_fixed(self.tm.upload_speed)}"
         elif c.state == CONNECTING:
             color, text = "#eab308", f"Connecting to {host}…"
         elif c.state == FAILED:
@@ -444,6 +446,8 @@ class BrowserWindow(QMainWindow):
         rows = [state, f"Server: {c.server.url if c.server.is_complete else '—'}",
                 f"User: {c.server.username or '—'}",
                 f"Response time: {c.latency_ms} ms" if c.latency_ms is not None else "Response time: —",
+                f"Download speed: {fmt_speed_fixed(self.tm.download_speed)}",
+                f"Upload speed: {fmt_speed_fixed(self.tm.upload_speed)}",
                 f"Last checked: {int(time.time() - c.last_check)} s ago" if c.last_check else "Last checked: —",
                 f"rclone: {c.daemon.version or '—'}",
                 f"Checked every {PROBE_INTERVAL} s; no answer within {PROBE_TIMEOUT} s counts as offline."]

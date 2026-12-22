@@ -208,6 +208,12 @@ struct ConnectionStatusPill: View {
         .popover(isPresented: $showDetails, arrowEdge: .bottom) { details }
     }
 
+    /// " · ↓ 4,20 MB/s ↑ 1,10 MB/s" while anything is downloading or uploading.
+    private var speeds: String {
+        guard transfers.transferringData else { return "" }
+        return " · ↓ \(Fmt.speedFixed(transfers.downloadSpeed))  ↑ \(Fmt.speedFixed(transfers.uploadSpeed))"
+    }
+
     private var unreachable: Bool {
         app.isConnected && (!app.serverReachable || transfers.waitingForConnection)
     }
@@ -228,7 +234,7 @@ struct ConnectionStatusPill: View {
         if unreachable { return "\(host) · offline" }
         switch app.connection {
         case .connected:
-            if let ms = app.latencyMs { return "\(host) · \(ms) ms" }
+            if let ms = app.latencyMs { return "\(host) · \(ms) ms" + speeds }
             return "\(host) · connected"
         case .connecting: return "Connecting to \(host)…"
         case .failed: return "\(host) · not connected"
@@ -250,6 +256,8 @@ struct ConnectionStatusPill: View {
                 row("Server", app.settings.isComplete ? app.settings.url : "—")
                 row("User", app.settings.username.isEmpty ? "—" : app.settings.username)
                 row("Response time", app.latencyMs.map { "\($0) ms" } ?? "—")
+                row("Download speed", Fmt.speedFixed(transfers.downloadSpeed))
+                row("Upload speed", Fmt.speedFixed(transfers.uploadSpeed))
                 row("Last checked", app.lastHealthCheck.map { Self.relative.localizedString(for: $0, relativeTo: Date()) } ?? "—")
                 row("rclone", app.rcloneVersion.isEmpty ? "—" : app.rcloneVersion)
                 if case .failed(let msg) = app.connection { row("Error", msg) }

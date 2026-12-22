@@ -150,6 +150,19 @@ class TransferManager(QObject):
     def total_speed(self) -> float:
         return sum(t.speed for t in self.transfers if t.running)
 
+    # Live speeds of running downloads / uploads (moves on the server don't pass through here).
+    @property
+    def download_speed(self) -> float:
+        return sum(t.speed for t in self.transfers if t.running and t.kind == DOWNLOAD)
+
+    @property
+    def upload_speed(self) -> float:
+        return sum(t.speed for t in self.transfers if t.running and t.kind == UPLOAD)
+
+    @property
+    def transferring_data(self) -> bool:
+        return any(t.running and t.kind in (DOWNLOAD, UPLOAD) for t in self.transfers)
+
     # ---------------------------------------------------------------- starting
 
     def start_job(self, kind: str, name: str, is_folder: bool, source: str, destination: str,
