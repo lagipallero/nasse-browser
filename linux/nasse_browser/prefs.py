@@ -333,12 +333,45 @@ class SettingsDialog(QDialog):
 
         def failed(e):
             done()
-            QMessageBox.warning(self, "VPN helper", str(e))
+            from .vpn import SetupNeedsTerminal
+            if isinstance(e, SetupNeedsTerminal):
+                self._offer_terminal_setup(e)
+            elif str(e) != "Cancelled.":
+                QMessageBox.warning(self, "VPN helper", str(e))
 
         if vpn.helper_installed and not vpn.helper_outdated:
             vpn.uninstall_helper(done, failed)
         else:
             vpn.install_helper(done, failed)     # set up, or update an older helper
+
+    def _offer_terminal_setup(self, e) -> None:
+        """pkexec didn't work: run the same setup in a terminal with sudo instead."""
+        from PySide6.QtGui import QGuiApplication
+        vpn = self.conn.vpn
+        box = QMessageBox(QMessageBox.Warning, "VPN helper", str(e), parent=self)
+        box.setInformativeText("You can run the same setup in a terminal instead; it asks for your password there "
+                               "(sudo). Afterwards, come back and click “Check Again”.\n\n" + e.command)
+        run_btn = box.addButton("Run in Terminal", QMessageBox.AcceptRole)
+        copy_btn = box.addButton("Copy Command", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(run_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is copy_btn:
+            QGuiApplication.clipboard().setText(e.command)
+        elif clicked is run_btn and not vpn.open_terminal(e.command):
+            QGuiApplication.clipboard().setText(e.command)
+            QMessageBox.information(self, "VPN helper", "No terminal program was found. The command is on the "
+                                    "clipboard: paste it into a terminal, then click “Check Again”.")
+        if clicked in (run_btn, copy_btn):
+            self.vpn_helper_button.setText("Check Again")
+            self.vpn_helper_button.clicked.disconnect()
+            self.vpn_helper_button.clicked.connect(self._check_again)
+
+    def _check_again(self) -> None:
+        self.vpn_helper_button.clicked.disconnect()
+        self.vpn_helper_button.clicked.connect(self._helper_clicked)
+        self.conn.vpn.check_helper(self._vpn_refresh)
 
     def _vpn_connect_clicked(self) -> None:
         vpn, server = self.conn.vpn, self.conn.server

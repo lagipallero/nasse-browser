@@ -33,6 +33,23 @@ class VPNError(Exception):
     pass
 
 
+class SetupNeedsTerminal(VPNError):
+    """pkexec (the system password dialog) isn't available or refused; the same setup can be run
+    in a terminal with sudo instead. `command` is that command line."""
+
+    def __init__(self, message: str, command: str) -> None:
+        super().__init__(message)
+        self.command = command
+
+
+TERMINALS = [  # (program, arguments before the command to run)
+    ("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]), ("kgx", ["--"]), ("ptyxis", ["--"]),
+    ("konsole", ["-e"]), ("xfce4-terminal", ["-x"]), ("mate-terminal", ["-x"]), ("lxterminal", ["-e"]),
+    ("tilix", ["-e"]), ("kitty", []), ("alacritty", ["-e"]), ("foot", []), ("wezterm", ["start", "--"]),
+    ("xterm", ["-e"]),
+]
+
+
 # Tests only: run the helper unprivileged in a scratch folder instead of through sudo.
 _TEST_ROOT = os.environ.get("NASSE_VPN_TEST_ROOT")
 
@@ -198,13 +215,49 @@ class VPNManager(QObject):
 
         run_async(work, finished, lambda e: finished((False, "")))
 
+    @staticmethod
+    def setup_command(args: list[str]) -> str:
+        """The setup as a terminal command (for when pkexec can't be used)."""
+        import shlex
+        return "sudo sh " + " ".join(shlex.quote(a) for a in [str(RESOURCES / "vpn-setup.sh"), *args])
+
     def _pkexec(self, args: list[str]) -> None:
+        import shutil
         script = str(RESOURCES / "vpn-setup.sh")
+        command = self.setup_command(args)
+        if not shutil.which("pkexec"):
+            raise SetupNeedsTerminal("pkexec (the system password dialog) isn't installed.", command)
         r = subprocess.run(["pkexec", "/bin/sh", script, *args], capture_output=True, text=True, timeout=600)
-        if r.returncode in (126, 127) and not r.stderr.strip():
+        out = (r.stderr or r.stdout).strip()
+        if r.returncode == 0:
+            return
+        applog.log.add_threadsafe(ERROR, "VPN", f"VPN setup through pkexec failed (exit {r.returncode}): {out or 'no message'}")
+        if out.startswith("vpn-setup:"):            # the setup itself ran and reported a problem
+            raise VPNError(out.replace("vpn-setup: ", ""))
+        low = out.lower()
+        if r.returncode == 126 and ("dismissed" in low or not out):
             raise VPNError("Cancelled.")
-        if r.returncode != 0:
-            raise VPNError((r.stderr or r.stdout).strip().replace("vpn-setup: ", "") or "The setup failed.")
+        # pkexec/polkit couldn't ask for or accept the password (no polkit agent, not in a desktop
+        # session, policy refuses, …): offer the terminal instead.
+        raise SetupNeedsTerminal(f"The system password dialog didn't work: {out or f'pkexec exit code {r.returncode}'}",
+                                 command)
+
+    def open_terminal(self, command: str) -> bool:
+        """Runs `command` in a terminal window (waits for Enter at the end). False if none found."""
+        import shutil
+        script = f"{command}; status=$?; echo; if [ $status = 0 ]; then echo 'Done. You can close this window.'; " \
+                 f"else echo \"The setup failed (exit $status).\"; fi; read -r _"
+        for prog, pre in TERMINALS:
+            path = shutil.which(prog)
+            if path:
+                try:
+                    subprocess.Popen([path, *pre, "sh", "-c", script], start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    applog.log.info(f"Running the VPN setup in {prog}", "VPN")
+                    return True
+                except OSError:
+                    continue
+        return False
 
     def install_helper(self, done, failed) -> None:
         helper_src = str(Path(__file__).resolve().parent / "vpn_helper.py")
