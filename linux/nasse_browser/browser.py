@@ -65,9 +65,24 @@ class RemoteTree(QTreeView):
         if nodes and self.drag_outside and not self.dropped_inside:
             self.dragged_out.emit(nodes)
 
+    # Files dragged in from a file manager (or any other app) are always uploaded as a *copy*.
+    # Accepting a "move" (e.g. Shift held) could make the file manager delete the originals,
+    # while the upload still needs to read them.
+    def _from_other_app(self, e) -> bool:
+        return e.source() is None and e.mimeData().hasUrls()
+
     def dragEnterEvent(self, e) -> None:
         self.drag_outside = False
         super().dragEnterEvent(e)
+        if self._from_other_app(e) and e.isAccepted():
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
+
+    def dragMoveEvent(self, e) -> None:
+        super().dragMoveEvent(e)
+        if self._from_other_app(e) and e.isAccepted():
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
 
     def dragLeaveEvent(self, e) -> None:
         self.drag_outside = True
@@ -75,7 +90,15 @@ class RemoteTree(QTreeView):
 
     def dropEvent(self, e) -> None:
         self.dropped_inside = True
+        external = self._from_other_app(e)
+        if external:
+            e.setDropAction(Qt.CopyAction)
         super().dropEvent(e)
+        # Qt's handler ends with acceptProposedAction(), which would turn this back into the
+        # file manager's "move"; the answer the file manager sees is what's set last.
+        if external and e.isAccepted():
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
 
     def keyPressEvent(self, e) -> None:
         if self.state() == QAbstractItemView.EditingState:

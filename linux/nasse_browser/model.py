@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from PySide6.QtCore import (QAbstractItemModel, QCollator, QMimeData, QModelIndex, QSortFilterProxyModel,
+from PySide6.QtCore import (QAbstractItemModel, QCollator, QMimeData, QModelIndex, QSortFilterProxyModel, QTimer,
                             Qt, Signal)
 
 from . import applog
@@ -187,15 +187,20 @@ class RemoteModel(QAbstractItemModel):
         return target
 
     def dropMimeData(self, data, action, row, column, parent) -> bool:
-        target = self._drop_target(row, parent)
+        target = self._drop_target(row, parent).path
+        # The work (and any dialog it shows) starts after the drop has finished: some desktops,
+        # Wayland especially, cancel or stall a drop whose target doesn't answer right away.
         if data.hasFormat(MIME_REMOTE):
-            items = json.loads(bytes(data.data(MIME_REMOTE)).decode())
-            self.drop_remote.emit([(i["path"], i["dir"]) for i in items], target.path, action == Qt.CopyAction)
-        elif data.hasUrls():
+            items = [(i["path"], i["dir"]) for i in json.loads(bytes(data.data(MIME_REMOTE)).decode())]
+            copy = action == Qt.CopyAction
+            QTimer.singleShot(0, lambda: self.drop_remote.emit(items, target, copy))
+            return False  # never let the view remove rows itself; the tree refreshes from the server
+        if data.hasUrls():
             paths = [u.toLocalFile() for u in data.urls() if u.isLocalFile()]
             if paths:
-                self.drop_local.emit(paths, target.path)
-        return False  # never let the view remove rows itself; the tree refreshes from the server
+                QTimer.singleShot(0, lambda: self.drop_local.emit(paths, target))
+                return True   # accepted as a copy (see RemoteTree), so the file manager knows it worked
+        return False
 
     # ---------------------------------------------------------------- loading
 

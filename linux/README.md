@@ -52,7 +52,9 @@ The features match the Mac version:
   Click it for details and Reconnect.
 - **Drag & drop:**
   - Drag items onto a folder to move them on the server (hold Ctrl to copy).
-  - Drag files or folders from your file manager to upload them.
+  - Drag files or folders from your file manager (Files, Dolphin, Thunar, Nemo…) onto a folder in the list to
+    upload them there. Drop on a file to upload next to it, or on empty space for the top folder. Dropped files
+    are always *copied*, even if you hold Shift: your originals are never moved or deleted.
   - Drag items out of the window and let go anywhere else (desktop, file manager) to download them to
     your download folder. This can be turned off in Settings → Transfers.
 - **Keys:** Enter opens, F2 renames, Delete deletes, F5 refreshes. Typing filters the list (quick search),
