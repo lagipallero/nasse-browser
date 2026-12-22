@@ -20,7 +20,8 @@ from .model import DATE, KIND, MIME_REMOTE, NAME, SIZE, FilterProxy, Node, Remot
 from .rclone import RcError
 from .settings import Settings
 from .transfers import COPY, DOWNLOAD, MOVE, UPLOAD, TransferManager
-from .util import (CACHE_DIR, fmt_bytes, fmt_date, fmt_speed_fixed, rdisplay, rfs, rjoin, rname, rparent,
+from .util import (CACHE_DIR, fmt_bytes, fmt_bytes_fixed, fmt_date, fmt_speed_fixed, rdisplay, rfs, rjoin, rname,
+                   rparent,
                    run_async, rwithin, unique_path)
 
 EXPAND_LIMIT = 500
@@ -176,6 +177,7 @@ class BrowserWindow(QMainWindow):
         conn.state_changed.connect(self._on_state)
         conn.health_changed.connect(self._update_pill)
         conn.health_changed.connect(self._update_status)
+        conn.vpn.changed.connect(self._update_pill)
         conn.connected.connect(self._on_connected)
         transfers.totals_changed.connect(self._update_transfer_summary)
         transfers.totals_changed.connect(self._update_status)
@@ -396,8 +398,12 @@ class BrowserWindow(QMainWindow):
         c = self.conn
         host = c.server.display_name
         offline = c.is_connected and (not c.reachable or self.tm.waiting_for_connection)
+        if c.vpn.is_up:
+            host = "🔒 " + host            # connected through the VPN
         if offline:
             color, text = "#dc2626", f"{host} · offline"
+        elif c.vpn.problem and c.state != FAILED:
+            color, text = "#d97706", f"{host} · VPN: {c.vpn.state_text()}"
         elif c.state == CONNECTED:
             color, text = "#16a34a", f"{host} · {c.latency_ms} ms" if c.latency_ms is not None else f"{host} · connected"
         elif c.state == CONNECTING:
@@ -412,6 +418,24 @@ class BrowserWindow(QMainWindow):
     def _fill_pill_menu(self) -> None:
         c, m = self.conn, self.pill_menu
         m.clear()
+        vpn = c.vpn
+        if vpn.enabled or vpn.state != "off":
+            m.addSection("VPN")
+            rows = [f"VPN: {vpn.state_text()}",
+                    f"Config: {self.settings.get('vpn_config_name') or '—'}",
+                    f"VPN address: {vpn.local_ip or '—'}",
+                    f"VPN server: {vpn.server or self.settings.get('vpn_remotes') or '—'}"]
+            if vpn.is_up:
+                rows.append(f"Traffic: ↓ {fmt_bytes_fixed(vpn.bytes_in)}   ↑ {fmt_bytes_fixed(vpn.bytes_out)}")
+                if vpn.connected_since:
+                    rows.append(f"Connected for {int((time.time() - vpn.connected_since) / 60)} min")
+            for r in rows:
+                m.addAction(r).setEnabled(False)
+            if vpn.is_up:
+                m.addAction("Disconnect VPN", vpn.disconnect)
+            else:
+                m.addAction("Connect VPN", lambda: c.connect()).setEnabled(vpn.enabled)
+            m.addSection("NAS")
         offline = c.is_connected and not c.reachable
         state = {CONNECTED: "Connected", CONNECTING: "Connecting…", FAILED: "Not connected",
                  NOT_CONFIGURED: "No server configured"}[c.state]

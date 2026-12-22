@@ -76,6 +76,14 @@ DEFAULTS = {
     "auto_remove_completed": False,
     "hide_moves": False,
     "drag_out_downloads": True,     # dropping items outside the window downloads them
+    "vpn_enabled": False,
+    "vpn_mode": "always",           # "always" | "when_needed"
+    "vpn_config_name": "",
+    "vpn_username": "",
+    "vpn_needs_login": False,
+    "vpn_needs_key_password": False,
+    "vpn_remotes": "",
+    "vpn_disconnect_on_quit": True,
     "hide_enabled": True,
     "hide_patterns": DEFAULT_HIDE_PATTERNS,
     "quick_search": True,
@@ -210,6 +218,43 @@ class PasswordStore:
         fd = os.open(self.FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(base64.b64encode(password.encode()).decode())
+
+    # Other secrets (the VPN login), stored the same way under their own account name.
+    def read_secret(self, name: str) -> str:
+        tool = self._secret_tool()
+        if tool:
+            try:
+                r = subprocess.run([tool, "lookup", "service", APP_NAME, "account", name],
+                                   capture_output=True, text=True, timeout=120)
+                if r.returncode == 0:
+                    return r.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            return base64.b64decode((CONFIG_DIR / f"secret-{name}").read_text().strip()).decode()
+        except (OSError, ValueError):
+            return ""
+
+    def save_secret(self, name: str, value: str) -> None:
+        tool = self._secret_tool()
+        path = CONFIG_DIR / f"secret-{name}"
+        if tool:
+            try:
+                args = ([tool, "store", f"--label={APP_NAME} {name}", "service", APP_NAME, "account", name]
+                        if value else [tool, "clear", "service", APP_NAME, "account", name])
+                r = subprocess.run(args, input=value or None, text=True, capture_output=True, timeout=120)
+                if r.returncode == 0:
+                    path.unlink(missing_ok=True)
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not value:
+            path.unlink(missing_ok=True)
+            return
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(base64.b64encode(value.encode()).decode())
 
     def _remove_file(self) -> None:
         try:

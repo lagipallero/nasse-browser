@@ -15,6 +15,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$(swift build -c release --show-bin-path)/NasseBrowser" "$APP/Contents/MacOS/nasse-browser"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# VPN: the helper (installed root-owned by the one-time setup) and the setup script.
+cp "$(swift build -c release --show-bin-path)/VPNHelper" "$APP/Contents/MacOS/vpn-helper"
+cp Resources/vpn-setup.sh "$APP/Contents/Resources/vpn-setup.sh"
 
 if [ -z "${NO_RCLONE:-}" ] && command -v rclone >/dev/null; then
     RCLONE_BIN="$(realpath "$(command -v rclone)")"
@@ -29,6 +32,7 @@ fi
 SIGN_ID="nasse-browser Local Signing"
 if security find-identity -p codesigning | grep -q "\"$SIGN_ID\""; then
     codesign --force --sign "$SIGN_ID" "$APP/Contents/MacOS/rclone" 2>/dev/null || true
+    codesign --force --sign "$SIGN_ID" "$APP/Contents/MacOS/vpn-helper"
     codesign --force --sign "$SIGN_ID" "$APP"
     echo "Signed with \"$SIGN_ID\""
 else

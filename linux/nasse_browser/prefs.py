@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
-                               QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton,
+                               QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QRadioButton,
                                QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from .connection import CONNECTED, CONNECTING, FAILED, Connection
@@ -30,6 +30,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Settings — nasse-browser")
         tabs = QTabWidget()
         tabs.addTab(self._server_tab(), "Server")
+        tabs.addTab(self._vpn_tab(), "VPN")
         tabs.addTab(self._browser_tab(), "Browser")
         tabs.addTab(self._transfers_tab(), "Transfers")
         lay = QVBoxLayout(self)
@@ -179,6 +180,161 @@ class SettingsDialog(QDialog):
         else:
             self.status.setText("Not configured")
             self.status.setStyleSheet("")
+
+    # ------------------------------------------------------------------ VPN
+
+    def _vpn_tab(self) -> QWidget:
+        w = QWidget()
+        st, vpn = self.settings, self.conn.vpn
+
+        box = QGroupBox("OpenVPN")
+        a = QVBoxLayout(box)
+        enabled = QCheckBox("Connect to a VPN before connecting to the NAS")
+        enabled.setChecked(st.get("vpn_enabled"))
+        enabled.toggled.connect(lambda on: (st.set("vpn_enabled", on), None if on else vpn.disconnect()))
+        self.vpn_file = QLabel(st.get("vpn_config_name") or "None chosen")
+        choose = QPushButton("Choose .ovpn…")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Config file"))
+        row.addWidget(self.vpn_file, 1)
+        row.addWidget(choose)
+        self.vpn_remotes = _note("")
+        mode = QComboBox()
+        mode.addItem("Always", "always")
+        mode.addItem("Only when the NAS can't be reached without it", "when_needed")
+        mode.setCurrentIndex(max(0, mode.findData(st.get("vpn_mode"))))
+        mode.currentIndexChanged.connect(lambda _: st.set("vpn_mode", mode.currentData()))
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Connect the VPN"))
+        mode_row.addWidget(mode, 1)
+        quit_off = QCheckBox("Disconnect the VPN when quitting")
+        quit_off.setChecked(st.get("vpn_disconnect_on_quit"))
+        quit_off.toggled.connect(lambda on: st.set("vpn_disconnect_on_quit", on))
+        a.addWidget(enabled)
+        a.addLayout(row)
+        a.addWidget(self.vpn_remotes)
+        a.addLayout(mode_row)
+        a.addWidget(quit_off)
+        a.addWidget(_note("nasse-browser connects this VPN first, then the NAS. The VPN and the NAS each have "
+                          "their own section in the connection status (click the status in the toolbar)."))
+
+        self.vpn_login_box = QGroupBox("VPN login")
+        g = QFormLayout(self.vpn_login_box)
+        self.vpn_user = QLineEdit(st.get("vpn_username"))
+        self.vpn_pass = QLineEdit()
+        self.vpn_pass.setEchoMode(QLineEdit.Password)
+        self.vpn_keypass = QLineEdit()
+        self.vpn_keypass.setEchoMode(QLineEdit.Password)
+        g.addRow("Username", self.vpn_user)
+        g.addRow("Password", self.vpn_pass)
+        g.addRow("Key password", self.vpn_keypass)
+        g.addRow("", _note("Kept in your keyring. openvpn asks for these while connecting; they're never written to a file."))
+        self.vpn_user.editingFinished.connect(lambda: st.set("vpn_username", self.vpn_user.text().strip()))
+        self.vpn_pass.editingFinished.connect(lambda: run_async(
+            lambda v=self.vpn_pass.text(): self.conn.passwords.save_secret("vpn-password", v)))
+        self.vpn_keypass.editingFinished.connect(lambda: run_async(
+            lambda v=self.vpn_keypass.text(): self.conn.passwords.save_secret("vpn-key-password", v)))
+        run_async(lambda: (self.conn.passwords.read_secret("vpn-password"),
+                           self.conn.passwords.read_secret("vpn-key-password")),
+                  lambda pw: (self.vpn_pass.setText(pw[0]), self.vpn_keypass.setText(pw[1])))
+
+        helper = QGroupBox("VPN helper")
+        h = QVBoxLayout(helper)
+        self.vpn_helper_label = QLabel()
+        self.vpn_helper_button = QPushButton()
+        hr = QHBoxLayout()
+        hr.addWidget(self.vpn_helper_label, 1)
+        hr.addWidget(self.vpn_helper_button)
+        h.addLayout(hr)
+        h.addWidget(_note("Creating a VPN tunnel needs administrator rights. The one-time setup asks for your password "
+                          "once (installing openvpn if needed), then installs a small helper owned by the system and "
+                          "lets only your account start or stop the VPN without a password. Configs that would run "
+                          "scripts or load plugins are refused."))
+
+        status = QGroupBox("Status")
+        sr = QHBoxLayout(status)
+        self.vpn_state = QLabel()
+        self.vpn_state.setWordWrap(True)
+        self.vpn_state.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.vpn_connect = QPushButton()
+        sr.addWidget(self.vpn_state, 1)
+        sr.addWidget(self.vpn_connect)
+
+        lay = QVBoxLayout(w)
+        for b in (box, self.vpn_login_box, helper, status):
+            lay.addWidget(b)
+        lay.addStretch()
+
+        choose.clicked.connect(self._choose_ovpn)
+        self.vpn_helper_button.clicked.connect(self._helper_clicked)
+        self.vpn_connect.clicked.connect(self._vpn_connect_clicked)
+        vpn.changed.connect(self._vpn_refresh)
+        self._vpn_refresh()
+        vpn.check_helper()
+        return w
+
+    def _vpn_refresh(self) -> None:
+        st, vpn = self.settings, self.conn.vpn
+        self.vpn_file.setText(st.get("vpn_config_name") or "None chosen")
+        remotes = st.get("vpn_remotes")
+        self.vpn_remotes.setText(f"Server: {remotes}" if remotes else "")
+        self.vpn_login_box.setVisible(st.get("vpn_needs_login") or st.get("vpn_needs_key_password"))
+        if vpn.helper_installed:
+            self.vpn_helper_label.setText("✔ Set up · " + vpn.helper_status.split("; ")[-1])
+            self.vpn_helper_label.setStyleSheet("color: #16a34a;")
+            self.vpn_helper_button.setText("Remove Helper…")
+        else:
+            self.vpn_helper_label.setText("Not set up")
+            self.vpn_helper_label.setStyleSheet("color: #d97706;")
+            self.vpn_helper_button.setText("Set Up VPN Helper…")
+        self.vpn_state.setText(vpn.state_text())
+        self.vpn_connect.setText("Disconnect" if vpn.is_up else "Connect Now")
+        self.vpn_connect.setEnabled(vpn.is_up or (bool(st.get("vpn_config_name")) and vpn.helper_installed))
+
+    def _choose_ovpn(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Choose your OpenVPN config", "",
+                                              "OpenVPN configs (*.ovpn *.conf);;All files (*)")
+        if not path:
+            return
+        try:
+            p = self.conn.vpn.import_config(path)
+            text = f"Imported. Server: {', '.join(p.remotes)}."
+            if p.needs_credentials:
+                text += " This VPN needs a username and password (below)."
+            if p.removed:
+                text += f" Removed (not used by nasse-browser): {'; '.join(p.removed)}."
+            QMessageBox.information(self, "VPN config", text)
+        except Exception as e:  # noqa: BLE001 - shown to the user
+            QMessageBox.warning(self, "VPN config", str(e))
+        self._vpn_refresh()
+
+    def _helper_clicked(self) -> None:
+        vpn = self.conn.vpn
+        self.vpn_helper_button.setEnabled(False)
+
+        def done():
+            self.vpn_helper_button.setEnabled(True)
+            self._vpn_refresh()
+
+        def failed(e):
+            done()
+            QMessageBox.warning(self, "VPN helper", str(e))
+
+        (vpn.uninstall_helper if vpn.helper_installed else vpn.install_helper)(done, failed)
+
+    def _vpn_connect_clicked(self) -> None:
+        vpn, server = self.conn.vpn, self.conn.server
+        if vpn.is_up:
+            vpn.disconnect()
+            return
+        self.settings.set("vpn_username", self.vpn_user.text().strip())
+        self.conn.passwords.save_secret("vpn-password", self.vpn_pass.text())
+        self.conn.passwords.save_secret("vpn-key-password", self.vpn_keypass.text())
+        port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
+        self.vpn_connect.setEnabled(False)
+        run_async(lambda: vpn.ensure_connected_blocking(server.host, port, force=True),
+                  lambda _: self._vpn_refresh(),
+                  lambda e: (self._vpn_refresh(), QMessageBox.warning(self, "VPN", str(e))))
 
     # ------------------------------------------------------------------ Browser
 

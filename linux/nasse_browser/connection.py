@@ -10,7 +10,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import applog
 from .rclone import RcClient, RcError, RcloneDaemon
 from .settings import PasswordStore, ServerSettings, Settings
-from .util import REMOTE, rfs, run_async, url_encode_path
+from .vpn import VPNManager
+from .util import REMOTE, on_main, rfs, run_async, url_encode_path
 
 NOT_CONFIGURED, CONNECTING, CONNECTED, FAILED = "not_configured", "connecting", "connected", "failed"
 
@@ -27,7 +28,8 @@ def is_network_problem(msg: str) -> bool:
         return False
     return any(s in m for s in ("didn't answer", "didn’t answer", "no answer", "timeout", "timed out",
                                 "dial tcp", "no route", "network is unreachable", "connection refused",
-                                "connection reset", "host is down", "no such host", "eof"))
+                                "connection reset", "host is down", "no such host", "eof",
+                                "didn't connect within", "the vpn stopped"))
 
 
 def describe(msg: str) -> str:
@@ -47,6 +49,7 @@ class Connection(QObject):
     health_changed = Signal()         # reachable / latency updated
     connected = Signal()              # after each successful (re)connect
     server_unreachable = Signal()     # a live check got no answer
+    step_changed = Signal(str)        # "Connecting the VPN…", "Connecting to Home NAS…" (for the splash)
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()
@@ -54,6 +57,8 @@ class Connection(QObject):
         self.passwords = PasswordStore()
         self.daemon = RcloneDaemon()
         self.daemon.on_unexpected_exit = self._daemon_died
+        self.vpn = VPNManager(settings, self.passwords)
+        self.step = ""
         self.server: ServerSettings = settings.server()
         self.state = NOT_CONFIGURED
         self.error = ""
@@ -114,7 +119,14 @@ class Connection(QObject):
         transfers = self.settings.get("transfers")
         start = time.monotonic()
 
+        self._step(f"Connecting to {server.display_name}…")
+
         def work():
+            # The VPN comes first: the NAS may only be reachable through it.
+            port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
+            self.vpn.ensure_connected_blocking(server.host, port,
+                                               on_step=lambda s: on_main(lambda: self._step(s)))
+            on_main(lambda: self._step(f"Connecting to {server.display_name}…"))
             if not self.daemon.running or self.daemon.insecure != server.allow_self_signed:
                 self.daemon.start(server.allow_self_signed)
             client = self.daemon.client
@@ -188,6 +200,10 @@ class Connection(QObject):
 
         run_async(work, done, failed)
 
+    def _step(self, text: str) -> None:
+        self.step = text
+        self.step_changed.emit(text)
+
     def _daemon_died(self, message: str) -> None:
         with self._stream_lock:
             self._stream_base = None
@@ -199,6 +215,7 @@ class Connection(QObject):
     def shutdown(self) -> None:
         self._health.stop()
         self._retry.stop()
+        self.vpn.disconnect_on_quit()
         self.daemon.stop()
 
     # ------------------------------------------------------------------ live status

@@ -182,6 +182,7 @@ struct BrowserView: View {
 struct ConnectionStatusPill: View {
     @ObservedObject private var app = AppModel.shared
     @ObservedObject private var transfers = TransferManager.shared
+    @ObservedObject private var vpn = VPNManager.shared
     @Environment(\.openSettings) private var openSettings
     @State private var showDetails = false
 
@@ -189,6 +190,11 @@ struct ConnectionStatusPill: View {
         Button { showDetails.toggle() } label: {
             HStack(spacing: 6) {
                 Circle().fill(color).frame(width: 8, height: 8)
+                if vpn.isUp {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(.green)
+                        .help("Connected through the VPN")
+                }
                 Text(label)
                     .lineLimit(1)
                     .monospacedDigit()
@@ -208,6 +214,7 @@ struct ConnectionStatusPill: View {
 
     private var color: Color {
         if unreachable { return .red }
+        if vpn.problem { return .orange }
         return switch app.connection {
         case .connected: .green
         case .connecting: .yellow
@@ -231,9 +238,13 @@ struct ConnectionStatusPill: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if vpn.enabled || vpn.state != .off {
+                vpnSection
+                Divider()
+            }
             HStack(spacing: 8) {
                 Circle().fill(color).frame(width: 10, height: 10)
-                Text(stateText).font(.headline)
+                Text("NAS: " + stateText).font(.headline)
             }
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
                 row("Server", app.settings.isComplete ? app.settings.url : "—")
@@ -259,7 +270,47 @@ struct ConnectionStatusPill: View {
             }
         }
         .padding(14)
-        .frame(width: 340, alignment: .leading)
+        .frame(width: 360, alignment: .leading)
+    }
+
+    private var vpnColor: Color {
+        switch vpn.state {
+        case .connected: .green
+        case .notNeeded, .off: .gray
+        case .connecting, .reconnecting: .yellow
+        case .failed, .disconnected: .red
+        }
+    }
+
+    private var vpnSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: vpn.isUp ? "lock.shield.fill" : "lock.shield")
+                    .foregroundStyle(vpnColor)
+                Text("VPN: " + vpn.stateText).font(.headline).lineLimit(2)
+            }
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+                row("Config", vpn.configName.isEmpty ? "—" : vpn.configName)
+                row("VPN address", vpn.localIP ?? "—")
+                row("VPN server", vpn.server ?? (UserDefaults.standard.string(forKey: PrefKey.vpnRemotes).flatMap { $0.isEmpty ? nil : $0 } ?? "—"))
+                if vpn.isUp {
+                    row("Traffic", "↓ \(Fmt.bytesFixed(vpn.bytesIn))   ↑ \(Fmt.bytesFixed(vpn.bytesOut))")
+                    row("Connected", vpn.connectedSince.map { Self.relative.localizedString(for: $0, relativeTo: Date()) } ?? "—")
+                }
+            }
+            .font(.callout)
+            HStack {
+                if vpn.isUp {
+                    Button("Disconnect VPN") { vpn.disconnect() }
+                } else {
+                    Button("Connect VPN") {
+                        showDetails = false
+                        Task { await app.connect() }
+                    }
+                    .disabled(!vpn.enabled)
+                }
+            }
+        }
     }
 
     private var stateText: String {

@@ -33,6 +33,34 @@ build it with `./build-linux.sh`, which writes `build/nasse-browser-linux.tar.gz
   The Browser tab hides names that match patterns (by default `.*, #*`: dotfiles and `#recycle`).
   The Transfers tab sets the download folder and the number of parallel transfers.
 
+## OpenVPN
+
+nasse-browser can connect an OpenVPN tunnel before it connects to the NAS (Settings → VPN):
+
+1. Install openvpn with Homebrew: `brew install openvpn`.
+2. In Settings → VPN, choose your `.ovpn` file. Certificate and key files it refers to are read from the same
+   folder and embedded. Enter the VPN login if it needs one; it's kept in the Keychain.
+3. Click **Set Up VPN Helper…** once and enter your password.
+4. Turn on **Connect to a VPN before connecting to the NAS**. Choose **Always**, or **Only when the NAS can't be
+   reached without it**, which skips the VPN at home or when another VPN client is already connected.
+
+The connection status in the toolbar then has separate VPN and NAS sections: the VPN's state, address, server,
+traffic and uptime, with Connect/Disconnect. A shield shows while the VPN is up. VPN messages go to the Log window.
+
+**How the one-time setup works.** Creating a tunnel needs root.
+- **What's installed:** the setup copies a small helper and a private copy of openvpn, with its libraries rewired
+  to load only those copies, into `/Library/PrivilegedHelperTools/local.nasse-browser/`, owned by root.
+- **Password-free use:** a sudoers rule in `/etc/sudoers.d/nasse-browser`, checked with `visudo`, lets only your
+  account run exactly `vpn-helper check|connect|disconnect` without a password.
+- **Config checks:** the helper refuses configs that would run scripts, load plugins or engines, or read or write
+  files. DNS "up/down" scripts are removed when you import the config. It starts openvpn with
+  `--script-security 1`, a clean environment (OpenSSL reads no config file and loads no extra modules), and a
+  management socket only your user may use. Your VPN login travels over that socket, never to a file.
+- **Removing it:** Settings → VPN → Remove Helper….
+
+**Known limitation:** without scripts, DNS servers pushed by the VPN aren't applied, so reach the NAS by IP
+address or a name your normal DNS resolves.
+
 ## Resuming after a lost connection
 
 When a transfer fails, the app checks whether the NAS can be reached. If it can't, the transfer

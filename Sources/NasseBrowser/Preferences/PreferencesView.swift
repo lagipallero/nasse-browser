@@ -10,6 +10,8 @@ struct PreferencesView: View {
         TabView {
             ServerPreferences()
                 .tabItem { Label("Server", systemImage: "externaldrive.connected.to.line.below") }
+            VPNPreferences()
+                .tabItem { Label("VPN", systemImage: "lock.shield") }
             BrowserPreferences()
                 .tabItem { Label("Browser", systemImage: "list.bullet.indent") }
             TransferPreferences()
@@ -276,6 +278,188 @@ struct BrowserPreferences: View {
 }
 
 // MARK: - Transfers
+
+// MARK: - VPN
+
+struct VPNPreferences: View {
+    @ObservedObject private var vpn = VPNManager.shared
+    @ObservedObject private var app = AppModel.shared
+    @AppStorage(PrefKey.vpnEnabled) private var enabled = false
+    @AppStorage(PrefKey.vpnMode) private var mode = "always"
+    @AppStorage(PrefKey.vpnConfigName) private var configName = ""
+    @AppStorage(PrefKey.vpnRemotes) private var remotes = ""
+    @AppStorage(PrefKey.vpnUsername) private var username = ""
+    @AppStorage(PrefKey.vpnNeedsLogin) private var needsLogin = false
+    @AppStorage(PrefKey.vpnNeedsKeyPassword) private var needsKeyPassword = false
+    @AppStorage(PrefKey.vpnDisconnectOnQuit) private var disconnectOnQuit = true
+    @State private var password = ""
+    @State private var keyPassword = ""
+    @State private var secretsLoaded = false
+    @State private var message: String?
+    @State private var messageIsError = false
+    @State private var busy = false
+
+    var body: some View {
+        PrefPage {
+            PrefSection(title: "OpenVPN",
+                        footer: "nasse-browser connects this VPN first, then the NAS. The VPN and the NAS each have their own section in the connection status.") {
+                Toggle("Connect to a VPN before connecting to the NAS", isOn: $enabled)
+                    .onChange(of: enabled) { _, on in if !on { vpn.disconnect() } }
+                HStack {
+                    Text("Config file")
+                    Text(configName.isEmpty ? "None chosen" : configName)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Choose .ovpn…", action: chooseConfig)
+                }
+                if !remotes.isEmpty {
+                    Text("Server: \(remotes)").font(.caption).foregroundStyle(.secondary)
+                }
+                Picker("Connect the VPN", selection: $mode) {
+                    Text("Always").tag("always")
+                    Text("Only when the NAS can’t be reached without it").tag("whenNeeded")
+                }
+                .fixedSize()
+                Toggle("Disconnect the VPN when quitting", isOn: $disconnectOnQuit)
+            }
+
+            if needsLogin || needsKeyPassword {
+                PrefSection(title: "VPN login",
+                            footer: "Kept in your Keychain. openvpn asks for these while connecting; they're never written to a file.") {
+                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                        if needsLogin {
+                            GridRow {
+                                fieldLabel("Username")
+                                TextField("Username", text: $username).labelsHidden()
+                            }
+                            GridRow {
+                                fieldLabel("Password")
+                                SecureField("Password", text: $password).labelsHidden()
+                                    .onSubmit(saveSecrets)
+                            }
+                        }
+                        if needsKeyPassword {
+                            GridRow {
+                                fieldLabel("Key password")
+                                SecureField("Private key password", text: $keyPassword).labelsHidden()
+                                    .onSubmit(saveSecrets)
+                            }
+                        }
+                    }
+                }
+            }
+
+            PrefSection(title: "VPN helper", footer: helperFooter) {
+                HStack(alignment: .firstTextBaseline) {
+                    if vpn.helperInstalled {
+                        Label("Set up · \(vpn.helperStatus?.components(separatedBy: "; ").last ?? "")",
+                              systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .lineLimit(1).truncationMode(.tail)
+                    } else {
+                        Label("Not set up", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                    Spacer()
+                    if vpn.helperInstalled {
+                        Button("Remove Helper…") { run { try await vpn.uninstallHelper() } }
+                    } else {
+                        Button("Set Up VPN Helper…") { run { try await vpn.installHelper() } }
+                            .disabled(VPNManager.homebrewOpenVPN() == nil)
+                    }
+                }
+                if VPNManager.homebrewOpenVPN() == nil {
+                    Text("openvpn isn’t installed. Install it with Homebrew (in Terminal: brew install openvpn), then set up the helper.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+
+            PrefSection(title: "Status") {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(vpn.stateText).lineLimit(3)
+                    Spacer()
+                    if busy { ProgressView().controlSize(.small) }
+                    if vpn.isUp {
+                        Button("Disconnect") { vpn.disconnect() }
+                    } else {
+                        Button("Connect Now") { connectNow() }
+                            .disabled(busy || configName.isEmpty || !vpn.helperInstalled)
+                    }
+                }
+                if let message {
+                    Text(message).font(.callout)
+                        .foregroundStyle(messageIsError ? Color.red : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .onAppear {
+            if !secretsLoaded {
+                password = Keychain.readSecret(account: "vpn-password")
+                keyPassword = Keychain.readSecret(account: "vpn-key-password")
+                secretsLoaded = true
+            }
+            Task { await vpn.checkHelper() }
+        }
+        .onDisappear(perform: saveSecrets)
+    }
+
+    private var helperFooter: String {
+        "Creating a VPN tunnel needs administrator rights. The one-time setup asks for your password once, then installs a small helper and a private copy of openvpn owned by the system, and lets only your account start or stop the VPN without a password. Configs that would run scripts or load plugins are refused."
+    }
+
+    private func saveSecrets() {
+        guard secretsLoaded else { return }
+        Keychain.saveSecret(password, account: "vpn-password")
+        Keychain.saveSecret(keyPassword, account: "vpn-key-password")
+    }
+
+    private func chooseConfig() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "ovpn") ?? .data, UTType(filenameExtension: "conf") ?? .data]
+        panel.allowsOtherFileTypes = true
+        panel.prompt = "Use"
+        panel.message = "Choose your OpenVPN config (.ovpn). Certificate and key files it refers to are read from the same folder."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let p = try vpn.importConfig(from: url)
+            var text = "Imported. Server: \(p.remotes.joined(separator: ", "))."
+            if p.needsCredentials { text += " This VPN needs a username and password (below)." }
+            if !p.removed.isEmpty { text += " Removed (not used by nasse-browser): \(p.removed.joined(separator: "; "))." }
+            show(text, error: false)
+        } catch {
+            show(error.localizedDescription, error: true)
+        }
+    }
+
+    private func connectNow() {
+        saveSecrets()
+        let defaultPort = app.settings.scheme == "https" ? 443 : 80
+        run {
+            try await vpn.ensureConnected(host: app.settings.host, port: Int(app.settings.port) ?? defaultPort,
+                                          force: true) { _ in }
+        }
+    }
+
+    private func run(_ work: @escaping () async throws -> Void) {
+        busy = true
+        message = nil
+        Task {
+            do {
+                try await work()
+            } catch {
+                show(error.localizedDescription, error: true)
+            }
+            busy = false
+        }
+    }
+
+    private func show(_ text: String, error: Bool) {
+        message = text
+        messageIsError = error
+    }
+}
 
 struct TransferPreferences: View {
     @AppStorage(PrefKey.downloadFolder) private var downloadFolder = ""

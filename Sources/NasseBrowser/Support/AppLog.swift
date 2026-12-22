@@ -24,6 +24,7 @@ final class AppLog: ObservableObject {
         case app = "App"
         case server = "Server"
         case rclone = "rclone"
+        case vpn = "VPN"
     }
 
     struct Entry: Identifiable {
@@ -39,8 +40,9 @@ final class AppLog: ObservableObject {
     private static let maxEntries = 5000
 
     /// The log is also appended to this file, so it survives restarts.
-    static let fileURL: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Logs/nasse-browser/nasse-browser.log")
+    static let fileURL: URL = ProcessInfo.processInfo.environment["NASSE_LOG_FILE"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/nasse-browser/nasse-browser.log")
     private let fileQueue = DispatchQueue(label: "nasse.log.file")
     private var fileHandle: FileHandle?
 

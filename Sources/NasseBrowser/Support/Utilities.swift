@@ -230,6 +230,23 @@ enum Keychain {
                 stdin: "\(encoded)\n\(encoded)\n")
     }
 
+    /// Other secrets (the VPN login), stored the same way under their own account name.
+    static func readSecret(account: String) -> String {
+        guard let out = run(["find-generic-password", "-s", "nasse-browser.secrets", "-a", account, "-w"]),
+              let data = Data(base64Encoded: out.trimmingCharacters(in: .whitespacesAndNewlines)) else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    static func saveSecret(_ value: String, account: String) {
+        guard !value.isEmpty else {
+            _ = run(["delete-generic-password", "-s", "nasse-browser.secrets", "-a", account])
+            return
+        }
+        let encoded = Data(value.utf8).base64EncodedString()
+        _ = run(["add-generic-password", "-U", "-s", "nasse-browser.secrets", "-a", account,
+                 "-l", "nasse-browser \(account)", "-w"], stdin: "\(encoded)\n\(encoded)\n")
+    }
+
     private static func readLegacyPassword() -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

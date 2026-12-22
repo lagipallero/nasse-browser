@@ -44,12 +44,16 @@ lipo -create .build/arm64-apple-macosx/release/NasseBrowser .build/x86_64-apple-
 cp "$TMP/rclone" "$APP/Contents/MacOS/rclone"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+lipo -create .build/arm64-apple-macosx/release/VPNHelper .build/x86_64-apple-macosx/release/VPNHelper \
+     -output "$APP/Contents/MacOS/vpn-helper"
+cp Resources/vpn-setup.sh "$APP/Contents/Resources/vpn-setup.sh"
 { echo "nasse-browser includes rclone $RV (https://rclone.org), used under the MIT licence:"; echo; cat "$TMP/rclone-LICENSE.txt"; } \
     > "$APP/Contents/Resources/rclone-LICENSE.txt"
 
 SIGN_ID="nasse-browser Local Signing"
 if security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGN_ID\""; then
     codesign --force --sign "$SIGN_ID" "$APP/Contents/MacOS/rclone"
+    codesign --force --sign "$SIGN_ID" "$APP/Contents/MacOS/vpn-helper"
     codesign --force --sign "$SIGN_ID" "$APP"
 else
     codesign --force --deep --sign - "$APP"

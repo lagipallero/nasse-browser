@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        VPNManager.shared.disconnectOnQuit()
         AppModel.shared.daemon.stop()
     }
 }

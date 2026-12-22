@@ -103,6 +103,7 @@ class Splash(QWidget):
         browser_btn.clicked.connect(self._show_browser)
         retry_btn.clicked.connect(lambda: conn.connect())
         conn.state_changed.connect(self._state)
+        conn.step_changed.connect(lambda text: self.connecting_text.setText(text))
         self._shown = QElapsedTimer()
 
     def start(self) -> None:
@@ -120,7 +121,7 @@ class Splash(QWidget):
     def _state(self, state: str) -> None:
         name = self.conn.server.display_name
         if state == CONNECTING:
-            self.connecting_text.setText(f"Connecting to {name}…")
+            self.connecting_text.setText(self.conn.step or f"Connecting to {name}…")
             self.pages.setCurrentIndex(0)
         elif state == FAILED:
             self.fail_title.setText(f"Can’t Connect to {name}")

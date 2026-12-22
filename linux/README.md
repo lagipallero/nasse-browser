@@ -83,6 +83,27 @@ The features match the Mac version:
 - **Log** (Ctrl+Shift+L): rclone's messages, server errors, connection changes and transfers.
   Filter, copy or save it. It is also written to `~/.local/state/nasse-browser/nasse-browser.log`.
 
+## OpenVPN
+
+nasse-browser can connect an OpenVPN tunnel before the NAS (Settings → VPN):
+
+1. Choose your `.ovpn` file. Certificate and key files it refers to are read from the same folder and embedded.
+   Enter the VPN login if it needs one; it's kept in your keyring.
+2. Click **Set Up VPN Helper…** once and enter your password in the system dialog (pkexec). This installs
+   openvpn with your package manager if it's missing, installs a small helper owned by root
+   (`/usr/local/libexec/nasse-browser/vpn-helper`), and adds a sudoers rule (`/etc/sudoers.d/nasse-browser`,
+   checked with `visudo`) that lets only your account run exactly `vpn-helper check|connect|disconnect`.
+3. Turn on **Connect to a VPN before connecting to the NAS**: **Always**, or **Only when the NAS can't be
+   reached without it**.
+
+The status menu in the toolbar shows separate VPN and NAS sections, with Connect/Disconnect VPN. A 🔒 shows
+while the VPN is up.
+
+**Security:** the helper refuses configs that would run scripts, load plugins or read or write files. It runs the
+system's root-owned openvpn with `--script-security 1` and a management socket only your user may use. The VPN
+login is passed through that socket, never written to a file. **Known limitation:** VPN-pushed DNS servers aren't
+applied, so reach the NAS by IP address.
+
 ## Where things are stored
 
 | What | Where |

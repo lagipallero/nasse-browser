@@ -82,6 +82,14 @@ enum PrefKey {
     static let openWith = "openWithApp"            // "" = VLC, "default" = system default app, else an app path
     static let deepSearchFolders = "deepSearchFolders"
     static let deepSearchFiles = "deepSearchFiles"
+    static let vpnEnabled = "vpnEnabled"
+    static let vpnMode = "vpnMode"                  // "always" | "whenNeeded"
+    static let vpnConfigName = "vpnConfigName"
+    static let vpnUsername = "vpnUsername"
+    static let vpnNeedsLogin = "vpnNeedsLogin"
+    static let vpnNeedsKeyPassword = "vpnNeedsKeyPassword"
+    static let vpnRemotes = "vpnRemotes"
+    static let vpnDisconnectOnQuit = "vpnDisconnectOnQuit"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -96,6 +104,9 @@ enum PrefKey {
             openWith: "",
             deepSearchFolders: true,
             deepSearchFiles: true,
+            vpnEnabled: false,
+            vpnMode: "always",
+            vpnDisconnectOnQuit: true,
         ])
     }
 }
@@ -116,6 +127,8 @@ final class AppModel: ObservableObject {
     /// Incremented after each successful (re)connect so the browser knows to reload.
     @Published private(set) var connectionID = 0
     @Published private(set) var rcloneVersion = ""
+    /// What the splash shows while connecting ("Connecting the VPN…", "Connecting to Home NAS…").
+    @Published private(set) var connectStep = ""
 
     // Live server status, checked every few seconds while connected.
     @Published private(set) var serverReachable = true
@@ -194,11 +207,18 @@ final class AppModel: ObservableObject {
         healthTask?.cancel()
         let connectStart = Date()
         if !background {
+            connectStep = "Connecting to \(settings.displayName)…"
             connection = .connecting
             AppLog.shared.add(.info, .app, "Connecting to \(settings.url)…")
             SplashController.shared.show(hideBrowser: false)   // no-op if the launch splash is already up
         }
         do {
+            // The VPN comes first: the NAS may only be reachable through it.
+            let defaultPort = settings.scheme == "https" ? 443 : 80
+            try await VPNManager.shared.ensureConnected(host: settings.host, port: Int(settings.port) ?? defaultPort) { [weak self] step in
+                self?.connectStep = step
+            }
+            connectStep = "Connecting to \(settings.displayName)…"
             if !daemon.isRunning || daemon.insecure != settings.allowSelfSigned {
                 if daemon.isRunning && TransferManager.shared.activeCount > 0 {
                     throw RcError(message: "Changing the certificate setting restarts rclone. Wait for active transfers to finish, then connect again.")
@@ -219,7 +239,9 @@ final class AppModel: ObservableObject {
             if let password {
                 pass = password
             } else {
-                pass = await Task.detached { Keychain.readPassword() }.value
+                // (Tests with NASSE_TEST_NO_KEYCHAIN never touch the real Keychain entry.)
+                pass = ProcessInfo.processInfo.environment["NASSE_TEST_NO_KEYCHAIN"] != nil ? ""
+                    : await Task.detached { Keychain.readPassword() }.value
                 let ms = Int(Date().timeIntervalSince(keychainStart) * 1000)
                 if ms > 300 { AppLog.shared.add(.info, .app, "Reading the password from the Keychain took \(ms) ms") }
             }
@@ -282,7 +304,8 @@ final class AppModel: ObservableObject {
         let m = error.localizedDescription.lowercased()
         if m.contains("401") || m.contains("403") || m.contains("certificate") { return false }
         return ["didn't answer", "timeout", "timed out", "dial tcp", "no route", "network is unreachable",
-                "connection refused", "connection reset", "host is down", "no such host", "eof"].contains { m.contains($0) }
+                "connection refused", "connection reset", "host is down", "no such host", "eof",
+                "didn't connect within", "the vpn stopped"].contains { m.contains($0) }
     }
 
     /// Lists the server root; throws its error, or a timeout error if there's no answer in time.

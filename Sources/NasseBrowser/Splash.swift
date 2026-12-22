@@ -193,7 +193,7 @@ struct SplashView: View {
                 .font(.title2.weight(.semibold))
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Connecting to \(app.settings.displayName)…")
+                Text(app.connectStep.isEmpty ? "Connecting to \(app.settings.displayName)…" : app.connectStep)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
