@@ -47,6 +47,11 @@ any failed or stopped transfer.
 
 The transfer list isn't saved, so a transfer can only be resumed while the app is still running.
 
+## Download
+
+Ready-made downloads for macOS (Apple Silicon and Intel) and Linux are on the
+[Releases page](https://github.com/lagipallero/nasse-browser/releases). `./release.sh` builds them.
+
 ## Build
 
 Requirements: macOS 14+, the Swift toolchain (the Xcode Command Line Tools are enough), and rclone (`brew install rclone`).
