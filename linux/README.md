@@ -53,6 +53,8 @@ The features match the Mac version:
 - **Drag & drop:**
   - Drag items onto a folder to move them on the server (hold Ctrl to copy).
   - Drag files or folders from your file manager to upload them.
+  - Drag items out of the window and let go anywhere else (desktop, file manager) to download them to
+    your download folder. This can be turned off in Settings → Transfers.
 - **Keys:** Enter opens, F2 renames, Delete deletes, F5 refreshes. Typing filters the list (quick search),
   and Enter in the filter searches the whole NAS. Right-click for more, including expanding or
   collapsing a folder and all its subfolders.
@@ -94,7 +96,10 @@ automatically even if the app crashes.
 
 ## Differences from the Mac version
 
-- **No drag-out:** dragging items *out* to the file manager isn't supported; use Download or Download To… (Ctrl+Shift+D).
+- **Drag-out goes to the download folder:** on the Mac, dragging items out to Finder saves them where you drop them.
+  Linux has no common way to hand a not-yet-downloaded file to a file manager (the old XDS method doesn't work on
+  Wayland), so dropping outside the window downloads to your download folder instead. To choose a folder, use
+  Download To… (Ctrl+Shift+D). Pressing Esc while dragging outside the window also counts as a drop.
 - **Uploading through dialogs:** the upload dialog picks either files (Ctrl+U) or one folder (Ctrl+Shift+U).
   Dragging from the file manager can mix both.
 - **Closing quits:** closing the browser window quits the app, as is usual on Linux. It asks first if transfers are running.

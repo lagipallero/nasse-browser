@@ -75,6 +75,7 @@ DEFAULTS = {
     "auto_show_transfers": True,
     "auto_remove_completed": False,
     "hide_moves": False,
+    "drag_out_downloads": True,     # dropping items outside the window downloads them
     "hide_enabled": True,
     "hide_patterns": DEFAULT_HIDE_PATTERNS,
     "quick_search": True,

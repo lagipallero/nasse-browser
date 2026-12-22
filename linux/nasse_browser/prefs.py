@@ -297,8 +297,12 @@ class SettingsDialog(QDialog):
         hide_moves.setChecked(st.get("hide_moves"))
         hide_moves.toggled.connect(lambda on: st.set("hide_moves", on))
         f.addRow("Parallel file transfers", parallel)
+        drag_out = QCheckBox("Dragging items out of the window downloads them to the download folder")
+        drag_out.setChecked(st.get("drag_out_downloads"))
+        drag_out.toggled.connect(lambda on: st.set("drag_out_downloads", on))
         f.addRow("", auto_show)
         f.addRow("", hide_moves)
+        f.addRow("", drag_out)
 
         lay = QVBoxLayout(w)
         lay.addWidget(downloads)

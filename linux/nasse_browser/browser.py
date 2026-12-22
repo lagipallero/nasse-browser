@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHBoxL
 from . import applog
 from .connection import CONNECTED, CONNECTING, FAILED, NOT_CONFIGURED, PROBE_INTERVAL, PROBE_TIMEOUT, Connection
 from .icons import theme_icon
-from .model import DATE, KIND, NAME, SIZE, FilterProxy, Node, RemoteModel
+from .model import DATE, KIND, MIME_REMOTE, NAME, SIZE, FilterProxy, Node, RemoteModel
 from .rclone import RcError
 from .settings import Settings
 from .transfers import COPY, DOWNLOAD, MOVE, UPLOAD, TransferManager
@@ -44,10 +44,38 @@ class RemoteTree(QTreeView):
     open_requested = Signal()
     delete_requested = Signal()
     escape = Signal()
+    dragged_out = Signal(list)   # nodes dropped outside the browser window
 
     def __init__(self) -> None:
         super().__init__()
         self.quick_search_enabled = True
+        # Drag-out tracking. Linux has no common way to hand a not-yet-downloaded file to the
+        # file manager, so a drag that ends outside the window means "download these".
+        self.drag_outside = False
+        self.dropped_inside = False
+        self._drag_nodes: list = []
+
+    def startDrag(self, actions) -> None:
+        proxy = self.model()
+        self._drag_nodes = [proxy.node(i) for i in self.selectionModel().selectedRows(0)]
+        self.drag_outside = False
+        self.dropped_inside = False
+        super().startDrag(actions)        # runs the whole drag; returns when it's over
+        nodes, self._drag_nodes = self._drag_nodes, []
+        if nodes and self.drag_outside and not self.dropped_inside:
+            self.dragged_out.emit(nodes)
+
+    def dragEnterEvent(self, e) -> None:
+        self.drag_outside = False
+        super().dragEnterEvent(e)
+
+    def dragLeaveEvent(self, e) -> None:
+        self.drag_outside = True
+        super().dragLeaveEvent(e)
+
+    def dropEvent(self, e) -> None:
+        self.dropped_inside = True
+        super().dropEvent(e)
 
     def keyPressEvent(self, e) -> None:
         if self.state() == QAbstractItemView.EditingState:
@@ -82,6 +110,7 @@ class BrowserWindow(QMainWindow):
         self.conn, self.settings, self.tm = conn, settings, transfers
         self.setWindowTitle("nasse-browser")
         self.resize(1000, 640)
+        self.setAcceptDrops(True)   # only to notice drags leaving the window (see dragEnterEvent)
 
         self.model = RemoteModel(conn)
         self.proxy = FilterProxy(self.model)
@@ -163,6 +192,7 @@ class BrowserWindow(QMainWindow):
         t.open_requested.connect(self.open_selection)
         t.delete_requested.connect(self.delete_selection)
         t.escape.connect(self.end_quick_search)
+        t.dragged_out.connect(self._dragged_out)
         t.selectionModel().selectionChanged.connect(lambda *_: self._update_status())
         self.model.rename_requested.connect(self.rename)
         self.model.drop_remote.connect(self.transfer_remote)
@@ -1009,6 +1039,36 @@ class BrowserWindow(QMainWindow):
             self.model.load(parent, with_children)
         else:
             with_children()
+
+    # ================================================================ dragging out of the window
+
+    # The window itself takes part in the drag (without accepting drops) so the tree knows
+    # whether the pointer is still over the browser, e.g. over the toolbar, or has left it.
+    def dragEnterEvent(self, e) -> None:
+        if e.mimeData().hasFormat(MIME_REMOTE):
+            self.tree.drag_outside = False
+            e.accept()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e) -> None:
+        e.ignore()   # nothing to drop on outside the file list
+
+    def dragLeaveEvent(self, e) -> None:
+        self.tree.drag_outside = True
+
+    def dropEvent(self, e) -> None:
+        self.tree.dropped_inside = True
+        e.ignore()
+
+    def _dragged_out(self, nodes: list[Node]) -> None:
+        if not self.settings.get("drag_out_downloads") or not self.conn.is_connected:
+            return
+        items = self.top_level(nodes)
+        folder = self.settings.download_folder()
+        applog.log.info(f"Dragged {self._count([n.name for n in items])} out of the window: downloading to {folder}")
+        self.statusBar().showMessage(f"Downloading {self._count([n.name for n in items])} to {folder}", 6000)
+        self.download(items, folder)
 
     # ================================================================ closing
 
