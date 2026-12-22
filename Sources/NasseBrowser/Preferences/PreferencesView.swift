@@ -75,7 +75,7 @@ struct ServerPreferences: View {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
                     GridRow {
                         fieldLabel("Nickname")
-                        TextField("Nickname", text: $draft.nickname, prompt: Text("optional, e.g. Home NAS"))
+                        TextField("Nickname", text: $draft.nickname, prompt: Text("optional, e.g. Home server"))
                             .labelsHidden()
                             .help("Shown in the browser window instead of the address")
                     }
@@ -133,7 +133,7 @@ struct ServerPreferences: View {
             }
 
             PrefSection(title: "Security",
-                        footer: "Turn on if your NAS uses HTTPS with its own certificate. Only do this on a network you trust.") {
+                        footer: "Turn on if your server uses HTTPS with its own certificate. Only do this on a network you trust.") {
                 Toggle("Allow self-signed certificates", isOn: $draft.allowSelfSigned)
                     .disabled(draft.scheme != "https")
             }
@@ -243,7 +243,7 @@ struct BrowserPreferences: View {
             }
 
             PrefSection(title: "Search",
-                        footer: "Quick search: start typing in the file list (or press ⌘F) to filter the opened folders by name; press Return to Deep Search the whole NAS. When quick search is off, typing jumps to the first item whose name starts with what you type, as in Finder.") {
+                        footer: "Quick search: start typing in the file list (or press ⌘F) to filter the opened folders by name; press Return to Deep Search the whole server. When quick search is off, typing jumps to the first item whose name starts with what you type, as in Finder.") {
                 Toggle("Enable quick search", isOn: $searchEnabled)
             }
         }
@@ -259,7 +259,7 @@ struct BrowserPreferences: View {
 
     private var openFooter: String {
         if openWith == OpenWith.defaultChoice {
-            return "“Open” downloads the file to a temporary folder and opens it with the app macOS uses for its type. Changes you make there are not saved back to the NAS."
+            return "“Open” downloads the file to a temporary folder and opens it with the app macOS uses for its type. Changes you make there are not saved back to the server."
         }
         return "The app gets a stream URL, so videos play and seek without downloading first (works with VLC, IINA, mpv, QuickTime Player and other media players). “Open with Default App” is also in the right-click menu."
     }
@@ -270,7 +270,7 @@ struct BrowserPreferences: View {
         panel.allowedContentTypes = [.application]
         panel.canChooseDirectories = false
         panel.prompt = "Choose"
-        panel.message = "Choose the app that opens files from the NAS"
+        panel.message = "Choose the app that opens files from the server"
         if panel.runModal() == .OK, let url = panel.url {
             openWith = url == OpenWith.vlcURL ? "" : url.path
         }
@@ -292,6 +292,7 @@ struct VPNPreferences: View {
     @AppStorage(PrefKey.vpnNeedsLogin) private var needsLogin = false
     @AppStorage(PrefKey.vpnNeedsKeyPassword) private var needsKeyPassword = false
     @AppStorage(PrefKey.vpnDisconnectOnQuit) private var disconnectOnQuit = true
+    @AppStorage(PrefKey.vpnUseServerLogin) private var useServerLogin = false
     @State private var password = ""
     @State private var keyPassword = ""
     @State private var secretsLoaded = false
@@ -302,8 +303,8 @@ struct VPNPreferences: View {
     var body: some View {
         PrefPage {
             PrefSection(title: "OpenVPN",
-                        footer: "nasse-browser connects this VPN first, then the NAS. The VPN and the NAS each have their own section in the connection status.") {
-                Toggle("Connect to a VPN before connecting to the NAS", isOn: $enabled)
+                        footer: "nasse-browser connects this VPN first, then the server. The VPN and the server each have their own section in the connection status.") {
+                Toggle("Connect to a VPN before connecting to the server", isOn: $enabled)
                     .onChange(of: enabled) { _, on in if !on { vpn.disconnect() } }
                 HStack {
                     Text("Config file")
@@ -318,17 +319,19 @@ struct VPNPreferences: View {
                 }
                 Picker("Connect the VPN", selection: $mode) {
                     Text("Always").tag("always")
-                    Text("Only when the NAS can’t be reached without it").tag("whenNeeded")
+                    Text("Only when the server can’t be reached without it").tag("whenNeeded")
                 }
                 .fixedSize()
                 Toggle("Disconnect the VPN when quitting", isOn: $disconnectOnQuit)
             }
 
             if needsLogin || needsKeyPassword {
-                PrefSection(title: "VPN login",
-                            footer: "Kept in your Keychain. openvpn asks for these while connecting; they're never written to a file.") {
+                PrefSection(title: "VPN login", footer: loginFooter) {
+                    if needsLogin {
+                        Toggle("Use the same username and password as the server login", isOn: $useServerLogin)
+                    }
                     Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
-                        if needsLogin {
+                        if needsLogin && !useServerLogin {
                             GridRow {
                                 fieldLabel("Username")
                                 TextField("Username", text: $username).labelsHidden()
@@ -406,6 +409,13 @@ struct VPNPreferences: View {
             Task { await vpn.checkHelper() }
         }
         .onDisappear(perform: saveSecrets)
+    }
+
+    private var loginFooter: String {
+        let base = "Kept in your Keychain. openvpn asks for these while connecting; they're never written to a file."
+        guard needsLogin && useServerLogin else { return base }
+        let user = app.settings.username
+        return (user.isEmpty ? "No server username is set yet (Settings → Server). " : "The VPN logs in as “\(user)” with the server password. ") + base
     }
 
     private var helperFooter: String {

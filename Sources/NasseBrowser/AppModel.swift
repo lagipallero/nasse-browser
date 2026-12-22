@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 struct ServerSettings: Codable, Equatable {
-    /// Optional friendly name shown in the browser ("Home NAS").
+    /// Optional friendly name shown in the browser ("Home server").
     var nickname = ""
     var scheme = "http"
     var host = ""
@@ -90,6 +90,7 @@ enum PrefKey {
     static let vpnNeedsKeyPassword = "vpnNeedsKeyPassword"
     static let vpnRemotes = "vpnRemotes"
     static let vpnDisconnectOnQuit = "vpnDisconnectOnQuit"
+    static let vpnUseServerLogin = "vpnUseServerLogin"     // VPN login = the server's username/password
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -107,6 +108,7 @@ enum PrefKey {
             vpnEnabled: false,
             vpnMode: "always",
             vpnDisconnectOnQuit: true,
+            vpnUseServerLogin: false,
         ])
     }
 }
@@ -127,7 +129,7 @@ final class AppModel: ObservableObject {
     /// Incremented after each successful (re)connect so the browser knows to reload.
     @Published private(set) var connectionID = 0
     @Published private(set) var rcloneVersion = ""
-    /// What the splash shows while connecting ("Connecting the VPN…", "Connecting to Home NAS…").
+    /// What the splash shows while connecting ("Connecting the VPN…", "Connecting to Home server…").
     @Published private(set) var connectStep = ""
 
     // Live server status, checked every few seconds while connected.
@@ -213,7 +215,7 @@ final class AppModel: ObservableObject {
             SplashController.shared.show(hideBrowser: false)   // no-op if the launch splash is already up
         }
         do {
-            // The VPN comes first: the NAS may only be reachable through it.
+            // The VPN comes first: the server may only be reachable through it.
             let defaultPort = settings.scheme == "https" ? 443 : 80
             try await VPNManager.shared.ensureConnected(host: settings.host, port: Int(settings.port) ?? defaultPort) { [weak self] step in
                 self?.connectStep = step
@@ -328,7 +330,7 @@ final class AppModel: ObservableObject {
             return first
         }
         guard let result else {
-            throw RcError(message: "The server didn’t answer within \(Int(timeout)) seconds. Check that the NAS is on and reachable (VPN, network).")
+            throw RcError(message: "The server didn’t answer within \(Int(timeout)) seconds. Check that the server is on and reachable (VPN, network).")
         }
         try result.get()
     }
@@ -378,7 +380,7 @@ final class AppModel: ObservableObject {
                 self.lastHealthCheck = Date()
                 if !ok {
                     NotificationCenter.default.post(name: .nasseServerUnreachable, object: nil)
-                    // Maybe the NAS is only reachable through the VPN (e.g. another VPN client went away).
+                    // Maybe the server is only reachable through the VPN (e.g. another VPN client went away).
                     let port = Int(self.settings.port) ?? (self.settings.scheme == "https" ? 443 : 80)
                     if await VPNManager.shared.autoConnect(host: self.settings.host, port: port) {
                         if let ms = await self.probeServer() {
@@ -392,7 +394,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// An http://127.0.0.1 URL that streams `path` from the NAS through rclone. Supports Range requests
+    /// An http://127.0.0.1 URL that streams `path` from the server through rclone. Supports Range requests
     /// (seeking, resuming). The URL contains a random secret, so other local users can't guess it.
     func streamURL(for path: String) async throws -> URL {
         if streamServer == nil {
@@ -433,10 +435,10 @@ final class AppModel: ObservableObject {
             return "The server rejected the username or password (401 Unauthorized)."
         }
         if msg.localizedCaseInsensitiveContains("certificate") {
-            return "TLS certificate problem: \(msg)\nIf your NAS uses a self-signed certificate, enable “Allow self-signed certificates”."
+            return "TLS certificate problem: \(msg)\nIf your server uses a self-signed certificate, enable “Allow self-signed certificates”."
         }
         if msg.localizedCaseInsensitiveContains("connection refused") {
-            return "Connection refused. Check the address, port, and that WebDAV is enabled on the NAS.\n\(msg)"
+            return "Connection refused. Check the address, port, and that WebDAV is enabled on the server.\n\(msg)"
         }
         return msg
     }

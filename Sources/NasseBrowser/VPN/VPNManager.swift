@@ -3,7 +3,7 @@ import Foundation
 import Network
 import VPNConfig
 
-/// Connects an OpenVPN tunnel before the NAS, through the root-owned helper (set up once), and
+/// Connects an OpenVPN tunnel before the server, through the root-owned helper (set up once), and
 /// follows it through openvpn's management socket: state, addresses, traffic, log, login prompts.
 @MainActor
 final class VPNManager: ObservableObject {
@@ -11,7 +11,7 @@ final class VPNManager: ObservableObject {
 
     enum State: Equatable {
         case off                        // VPN not used
-        case notNeeded                  // "only when needed" and the NAS answered without it
+        case notNeeded                  // "only when needed" and the server answered without it
         case disconnected
         case connecting(String)         // step, e.g. "Waiting for the server"
         case connected
@@ -57,10 +57,16 @@ final class VPNManager: ObservableObject {
     var hasConfig: Bool { FileManager.default.fileExists(atPath: Self.configURL.path) }
     var isUp: Bool { state == .connected }
 
+    /// "Use the same username and password as the server login".
+    var usesServerLogin: Bool { defaults.bool(forKey: PrefKey.vpnUseServerLogin) }
+    var vpnUsername: String {
+        usesServerLogin ? AppModel.shared.settings.username : (defaults.string(forKey: PrefKey.vpnUsername) ?? "")
+    }
+
     var stateText: String {
         switch state {
         case .off: "Off"
-        case .notNeeded: "Not needed: the NAS answers without it"
+        case .notNeeded: "Not needed: the server answers without it"
         case .disconnected: "Disconnected"
         case .connecting(let step): step
         case .connected: "Connected"
@@ -117,13 +123,13 @@ final class VPNManager: ObservableObject {
 
     private var lastAutoConnect = Date.distantPast
 
-    /// The NAS stopped answering: if the VPN is on but not up, try bringing it up
+    /// The server stopped answering: if the VPN is on but not up, try bringing it up
     /// (at most every 30 seconds). Returns true if the VPN came up.
     func autoConnect(host: String, port: Int) async -> Bool {
         guard enabled, !isUp, Date().timeIntervalSince(lastAutoConnect) > 30 else { return false }
         if case .connecting = state { return false }
         lastAutoConnect = Date()
-        AppLog.shared.add(.info, .vpn, "The NAS isn't answering: connecting the VPN")
+        AppLog.shared.add(.info, .vpn, "The server isn't answering: connecting the VPN")
         do {
             try await ensureConnected(host: host, port: port) { _ in }
             return isUp
@@ -165,7 +171,7 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Connecting
 
-    /// Called before connecting to the NAS. Returns when the tunnel is up (or not needed);
+    /// Called before connecting to the server. Returns when the tunnel is up (or not needed);
     /// throws with a readable reason otherwise.
     /// `force`: connect even if "only when needed" would skip it (the Connect button).
     func ensureConnected(host: String, port: Int, force: Bool = false, onStep: @escaping (String) -> Void) async throws {
@@ -183,8 +189,10 @@ final class VPNManager: ObservableObject {
             }
         }
         guard hasConfig else { throw VPNError("No VPN config chosen. Choose an .ovpn file in Settings → VPN.") }
-        if defaults.bool(forKey: PrefKey.vpnNeedsLogin) && (defaults.string(forKey: PrefKey.vpnUsername) ?? "").isEmpty {
-            throw VPNError("This VPN needs a username and password. Enter them in Settings → VPN.")
+        if defaults.bool(forKey: PrefKey.vpnNeedsLogin) && vpnUsername.isEmpty {
+            throw VPNError(usesServerLogin
+                ? "The VPN uses the server login, but no server username is set (Settings → Server)."
+                : "This VPN needs a username and password. Enter them in Settings → VPN.")
         }
 
         state = .connecting("Starting the VPN…")
@@ -384,8 +392,8 @@ final class VPNManager: ObservableObject {
             return
         }
         if request.contains("'Auth'") {
-            let user = defaults.string(forKey: PrefKey.vpnUsername) ?? ""
-            let pass = Keychain.readSecret(account: "vpn-password")
+            let user = vpnUsername
+            let pass = usesServerLogin ? Keychain.readPassword() : Keychain.readSecret(account: "vpn-password")
             guard !user.isEmpty else {
                 finishWait(.failure(VPNError("This VPN needs a username and password. Enter them in Settings → VPN.")))
                 c.send("signal SIGTERM")

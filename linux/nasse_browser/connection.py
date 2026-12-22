@@ -1,4 +1,4 @@
-"""Connecting to the NAS through rclone: deadlines, automatic retries, live status, streaming."""
+"""Connecting to the server through rclone: deadlines, automatic retries, live status, streaming."""
 from __future__ import annotations
 
 import threading
@@ -37,10 +37,10 @@ def describe(msg: str) -> str:
     if "401" in m or "unauthorized" in m:
         return "The server rejected the username or password (401 Unauthorized)."
     if "certificate" in m or "x509" in m:
-        return (f"TLS certificate problem: {msg}\nIf your NAS uses a self-signed certificate, "
+        return (f"TLS certificate problem: {msg}\nIf your server uses a self-signed certificate, "
                 "enable “Allow self-signed certificates” in Settings.")
     if "connection refused" in m:
-        return f"Connection refused. Check the address, port, and that WebDAV is enabled on the NAS.\n{msg}"
+        return f"Connection refused. Check the address, port, and that WebDAV is enabled on the server.\n{msg}"
     return msg
 
 
@@ -49,7 +49,7 @@ class Connection(QObject):
     health_changed = Signal()         # reachable / latency updated
     connected = Signal()              # after each successful (re)connect
     server_unreachable = Signal()     # a live check got no answer
-    step_changed = Signal(str)        # "Connecting the VPN…", "Connecting to Home NAS…" (for the splash)
+    step_changed = Signal(str)        # "Connecting the VPN…", "Connecting to Home server…" (for the splash)
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()
@@ -122,7 +122,7 @@ class Connection(QObject):
         self._step(f"Connecting to {server.display_name}…")
 
         def work():
-            # The VPN comes first: the NAS may only be reachable through it.
+            # The VPN comes first: the server may only be reachable through it.
             port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
             self.vpn.ensure_connected_blocking(server.host, port,
                                                on_step=lambda s: on_main(lambda: self._step(s)))
@@ -165,7 +165,7 @@ class Connection(QObject):
             except RcError as e:
                 if e.message == "no answer in time":
                     raise RcError(f"The server didn’t answer within {CONNECT_TIMEOUT} seconds. "
-                                  "Check that the NAS is on and reachable (VPN, network).") from e
+                                  "Check that the server is on and reachable (VPN, network).") from e
                 raise
             return int((time.monotonic() - t1) * 1000), keychain_ms
 
@@ -255,7 +255,7 @@ class Connection(QObject):
         def probe_and_maybe_vpn():
             ms = self.probe()
             if ms is None:
-                # Maybe the NAS is only reachable through the VPN (e.g. another VPN client went away).
+                # Maybe the server is only reachable through the VPN (e.g. another VPN client went away).
                 server = self.server
                 port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
                 if self.vpn.auto_connect_blocking(server.host, port):

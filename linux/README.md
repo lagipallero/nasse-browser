@@ -88,7 +88,8 @@ The features match the Mac version:
 nasse-browser can connect an OpenVPN tunnel before the NAS (Settings → VPN):
 
 1. Choose your `.ovpn` file. Certificate and key files it refers to are read from the same folder and embedded.
-   Enter the VPN login if it needs one; it's kept in your keyring.
+   Enter the VPN login if it needs one (it's kept in your keyring), or tick **Use the same username and password
+   as the server login**.
 2. Click **Set Up VPN Helper…** once and enter your password in the system dialog (pkexec). This installs
    openvpn with your package manager if it's missing, installs a small helper owned by root
    (`/usr/local/libexec/nasse-browser/vpn-helper`), and adds a sudoers rule (`/etc/sudoers.d/nasse-browser`,

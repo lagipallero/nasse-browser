@@ -63,7 +63,7 @@ class SettingsDialog(QDialog):
     def _server_tab(self) -> QWidget:
         w = QWidget()
         self.nickname = QLineEdit()
-        self.nickname.setPlaceholderText("optional, e.g. Home NAS")
+        self.nickname.setPlaceholderText("optional, e.g. Home server")
         self.scheme = QComboBox()
         self.scheme.addItems(["HTTP", "HTTPS"])
         self.host = QLineEdit()
@@ -100,7 +100,7 @@ class SettingsDialog(QDialog):
         sec_box = QGroupBox("Security")
         s = QVBoxLayout(sec_box)
         s.addWidget(self.self_signed)
-        s.addWidget(_note("Turn on if your NAS uses HTTPS with its own certificate. "
+        s.addWidget(_note("Turn on if your server uses HTTPS with its own certificate. "
                           "Only do this on a network you trust."))
 
         self.status = QLabel()
@@ -189,7 +189,7 @@ class SettingsDialog(QDialog):
 
         box = QGroupBox("OpenVPN")
         a = QVBoxLayout(box)
-        enabled = QCheckBox("Connect to a VPN before connecting to the NAS")
+        enabled = QCheckBox("Connect to a VPN before connecting to the server")
         enabled.setChecked(st.get("vpn_enabled"))
         enabled.toggled.connect(lambda on: (st.set("vpn_enabled", on), None if on else vpn.disconnect()))
         self.vpn_file = QLabel(st.get("vpn_config_name") or "None chosen")
@@ -201,7 +201,7 @@ class SettingsDialog(QDialog):
         self.vpn_remotes = _note("")
         mode = QComboBox()
         mode.addItem("Always", "always")
-        mode.addItem("Only when the NAS can't be reached without it", "when_needed")
+        mode.addItem("Only when the server can't be reached without it", "when_needed")
         mode.setCurrentIndex(max(0, mode.findData(st.get("vpn_mode"))))
         mode.currentIndexChanged.connect(lambda _: st.set("vpn_mode", mode.currentData()))
         mode_row = QHBoxLayout()
@@ -215,11 +215,15 @@ class SettingsDialog(QDialog):
         a.addWidget(self.vpn_remotes)
         a.addLayout(mode_row)
         a.addWidget(quit_off)
-        a.addWidget(_note("nasse-browser connects this VPN first, then the NAS. The VPN and the NAS each have "
+        a.addWidget(_note("nasse-browser connects this VPN first, then the server. The VPN and the server each have "
                           "their own section in the connection status (click the status in the toolbar)."))
 
         self.vpn_login_box = QGroupBox("VPN login")
         g = QFormLayout(self.vpn_login_box)
+        self.vpn_same_login = QCheckBox("Use the same username and password as the server login")
+        self.vpn_same_login.setChecked(st.get("vpn_use_server_login"))
+        self.vpn_same_login.toggled.connect(lambda on: (st.set("vpn_use_server_login", on), self._vpn_refresh()))
+        g.addRow(self.vpn_same_login)
         self.vpn_user = QLineEdit(st.get("vpn_username"))
         self.vpn_pass = QLineEdit()
         self.vpn_pass.setEchoMode(QLineEdit.Password)
@@ -279,6 +283,13 @@ class SettingsDialog(QDialog):
         remotes = st.get("vpn_remotes")
         self.vpn_remotes.setText(f"Server: {remotes}" if remotes else "")
         self.vpn_login_box.setVisible(st.get("vpn_needs_login") or st.get("vpn_needs_key_password"))
+        needs_login = st.get("vpn_needs_login")
+        own_login = needs_login and not st.get("vpn_use_server_login")
+        form = self.vpn_login_box.layout()
+        self.vpn_same_login.setVisible(needs_login)
+        form.setRowVisible(self.vpn_user, own_login)
+        form.setRowVisible(self.vpn_pass, own_login)
+        form.setRowVisible(self.vpn_keypass, st.get("vpn_needs_key_password"))
         if vpn.helper_outdated:
             self.vpn_helper_label.setText("Set up, but an older version: update it to see openvpn's own error messages")
             self.vpn_helper_label.setStyleSheet("color: #d97706;")
@@ -380,7 +391,7 @@ class SettingsDialog(QDialog):
         b.addWidget(default_radio)
         b.addWidget(_note("A player gets a stream URL, so videos play and seek without downloading first "
                           "(VLC, mpv, Celluloid, …). Leave the command empty to detect one. The system default app "
-                          "gets a downloaded copy; changes made there are not sent back to the NAS. "
+                          "gets a downloaded copy; changes made there are not sent back to the server. "
                           "“Open with Default App” is always in the right-click menu."))
         self.player_radio.toggled.connect(lambda on: st.set("open_mode", "player" if on else "default"))
         self.player_cmd.editingFinished.connect(lambda: st.set("player_command", self.player_cmd.text().strip()))
@@ -408,7 +419,7 @@ class SettingsDialog(QDialog):
         quick.toggled.connect(lambda on: st.set("quick_search", on))
         d.addWidget(quick)
         d.addWidget(_note("Quick search: start typing in the file list (or press Ctrl+F) to filter the opened folders "
-                          "by name; press Enter to Deep Search the whole NAS. When it's off, typing jumps to the first "
+                          "by name; press Enter to Deep Search the whole server. When it's off, typing jumps to the first "
                           "matching name instead."))
 
         lay = QVBoxLayout(w)

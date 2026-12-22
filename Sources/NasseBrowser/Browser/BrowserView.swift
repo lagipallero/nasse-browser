@@ -62,7 +62,7 @@ struct BrowserView: View {
             ContentUnavailableView {
                 Label("No Server Configured", systemImage: "externaldrive.badge.questionmark")
             } description: {
-                Text("Enter your NAS address and login in Settings.")
+                Text("Enter your server address and login in Settings.")
             } actions: {
                 Button("Open Settings…") { openSettings() }
             }
@@ -93,10 +93,10 @@ struct BrowserView: View {
                 ProgressView().controlSize(.mini)
             }
             if transfers.waitingForConnection {
-                Text("Connection to the NAS lost. Transfers resume automatically when it’s back.")
+                Text("Connection to the server lost. Transfers resume automatically when it’s back.")
                     .foregroundStyle(.red).lineLimit(1)
             } else if app.isConnected && !app.serverReachable {
-                Text("The NAS isn’t answering. Checking again every few seconds…")
+                Text("The server isn’t answering. Checking again every few seconds…")
                     .foregroundStyle(.red).lineLimit(1)
             } else if let err = browser.errorText {
                 Text(err).foregroundStyle(.red).lineLimit(1).truncationMode(.tail).help(err)
@@ -151,7 +151,7 @@ struct BrowserView: View {
                 } label: {
                     Label("Deep Search", systemImage: "magnifyingglass")
                 }
-                .help("Deep Search the whole NAS (⇧⌘F). To filter the list, just start typing in it (⌘F).")
+                .help("Deep Search the whole server (⇧⌘F). To filter the list, just start typing in it (⌘F).")
                 .disabled(!app.isConnected)
             }
             Button { browser.newFolder() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
@@ -244,7 +244,7 @@ struct ConnectionStatusPill: View {
             }
             HStack(spacing: 8) {
                 Circle().fill(color).frame(width: 10, height: 10)
-                Text("NAS: " + stateText).font(.headline)
+                Text("Server: " + stateText).font(.headline)
             }
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
                 row("Server", app.settings.isComplete ? app.settings.url : "—")
@@ -352,7 +352,7 @@ struct SearchBox: View {
                 .frame(width: 190)
                 .focused($focused)
                 .onSubmit {
-                    // Return searches the whole NAS, not just the opened folders.
+                    // Return searches the whole server, not just the opened folders.
                     let q = browser.searchText.trimmingCharacters(in: .whitespaces)
                     guard !q.isEmpty else { return }
                     DeepSearch.shared.start(q)
@@ -368,7 +368,7 @@ struct SearchBox: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
-            .help("Close search (Esc). Press Return to search the whole NAS.")
+            .help("Close search (Esc). Press Return to search the whole server.")
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)

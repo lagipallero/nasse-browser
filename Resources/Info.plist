@@ -29,6 +29,6 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>nasse-browser connects to your NAS on the local network to browse and transfer files.</string>
+	<string>nasse-browser connects to your server on the local network to browse and transfer files.</string>
 </dict>
 </plist>

@@ -3,7 +3,7 @@
 Data goes to `<name>.nassepart`; an interrupted download continues with an HTTP Range request.
 The server's Last-Modified is stored with the partial (extended attribute, or a small sidecar
 file where xattrs aren't available) and sent back as If-Range, so a file that changed on the
-NAS in the meantime is downloaded again from the start instead of being stitched together.
+server in the meantime is downloaded again from the start instead of being stitched together.
 """
 from __future__ import annotations
 

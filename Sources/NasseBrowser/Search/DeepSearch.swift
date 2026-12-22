@@ -13,7 +13,7 @@ struct SearchResult: Identifiable {
     var sortDate: Date { modTime ?? .distantPast }
 }
 
-/// Searches the whole NAS by name. WebDAV has no server-side search, so this walks the folder
+/// Searches the whole server by name. WebDAV has no server-side search, so this walks the folder
 /// tree with rclone (several folders at a time) and streams matches in as they're found.
 @MainActor
 final class DeepSearch: ObservableObject {
@@ -145,7 +145,7 @@ struct DeepSearchView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Deep search: the whole NAS by name", text: $text)
+                TextField("Deep search: the whole server by name", text: $text)
                     .textFieldStyle(.roundedBorder)
                     .focused($fieldFocused)
                     .onSubmit(run)
@@ -238,7 +238,7 @@ struct DeepSearchView: View {
         } else if !search.query.isEmpty {
             s = "Stopped · \(found) in \(folders)"
         } else {
-            s = "Searches every folder on the NAS. Hidden names (Settings → Browser) are skipped."
+            s = "Searches every folder on the server. Hidden names (Settings → Browser) are skipped."
         }
         if search.unreadableFolders > 0 { s += " · \(search.unreadableFolders) folders couldn’t be read" }
         return s

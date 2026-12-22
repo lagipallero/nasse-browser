@@ -166,8 +166,8 @@ cat > "$DATA/applications/nasse-browser.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=nasse-browser
-GenericName=NAS File Browser
-Comment=Browse and transfer files on a WebDAV NAS (rclone)
+GenericName=WebDAV File Browser
+Comment=Browse and transfer files on a WebDAV server (rclone)
 Exec=$BIN/nasse-browser
 Icon=nasse-browser
 Terminal=false

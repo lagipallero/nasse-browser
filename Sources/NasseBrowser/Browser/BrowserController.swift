@@ -360,7 +360,7 @@ final class BrowserController: NSObject, ObservableObject {
 
     /// Expands a folder and every folder inside it (nil = the whole tree), listing folders that
     /// haven't been opened yet. Works level by level, a few folders at a time, and stops after
-    /// `expandFolderLimit` folders so a huge NAS isn't crawled by accident.
+    /// `expandFolderLimit` folders so a huge server isn't crawled by accident.
     func expandTree(_ item: RemoteItem?) {
         guard app.isConnected else { return }
         expandGeneration += 1
@@ -702,7 +702,7 @@ final class BrowserController: NSObject, ObservableObject {
     }
 
     /// Downloads each file to a temporary folder, then opens it with the app macOS uses for its type.
-    /// (Most apps can't open a stream URL.) Changes made in that app are not sent back to the NAS.
+    /// (Most apps can't open a stream URL.) Changes made in that app are not sent back to the server.
     func openWithDefaultApp(_ items: [RemoteItem]) {
         for f in items where !f.isDir {
             let dir = OpenWith.tempFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -803,7 +803,7 @@ final class BrowserController: NSObject, ObservableObject {
         }
     }
 
-    /// Moves or copies remote items into another remote folder (server-side when the NAS supports it).
+    /// Moves or copies remote items into another remote folder (server-side when the server supports it).
     func transferRemote(_ items: [(path: String, isDir: Bool)], to dirPath: String, copy: Bool) {
         let items = items.filter { RemotePath.parent($0.path) != dirPath }
         guard !items.isEmpty else { return }

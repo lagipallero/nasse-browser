@@ -1,4 +1,4 @@
-"""Deep Search: walks the whole NAS by name (WebDAV has no server-side search)."""
+"""Deep Search: walks the whole server by name (WebDAV has no server-side search)."""
 from __future__ import annotations
 
 import threading
@@ -170,7 +170,7 @@ class DeepSearchWindow(QWidget):
         self.resize(820, 500)
 
         self.field = QLineEdit()
-        self.field.setPlaceholderText("Deep search: the whole NAS by name")
+        self.field.setPlaceholderText("Deep search: the whole server by name")
         self.field.setClearButtonEnabled(True)
         self.folders = QCheckBox("Search folders")
         self.files = QCheckBox("Search files")
@@ -287,7 +287,7 @@ class DeepSearchWindow(QWidget):
         elif s.query:
             text = f"Stopped · {found} in {folders}"
         else:
-            text = "Searches every folder on the NAS. Hidden names (Settings → Browser) are skipped."
+            text = "Searches every folder on the server. Hidden names (Settings → Browser) are skipped."
         if s.unreadable:
             text += f" · {s.unreadable} folders couldn’t be read"
         self.status.setText(text)

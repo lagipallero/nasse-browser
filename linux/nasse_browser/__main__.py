@@ -1,4 +1,4 @@
-"""nasse-browser for Linux: browse and transfer files on a WebDAV NAS, built on rclone.
+"""nasse-browser for Linux: browse and transfer files on a WebDAV server, built on rclone.
 
 Run with:  python3 -m nasse_browser
 """

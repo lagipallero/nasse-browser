@@ -402,7 +402,7 @@ final class TransferManager: ObservableObject {
 
     // MARK: Lost connections
 
-    /// A transfer stopped with an error. If the NAS can't be reached, wait for it and resume;
+    /// A transfer stopped with an error. If the server can't be reached, wait for it and resume;
     /// otherwise it is a real failure (with a Resume button).
     private func handleFailure(_ t: Transfer, _ message: String, retryIfReachable: Bool = false) {
         guard t.isRunning else { return }

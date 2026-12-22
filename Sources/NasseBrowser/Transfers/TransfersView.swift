@@ -195,7 +195,7 @@ struct TransferRow: View {
             if transfer.isFolder, let cur = transfer.currentFile { s += "\n" + cur }
             return s
         case .waiting:
-            return "Connection lost. Resumes automatically when the NAS is reachable."
+            return "Connection lost. Resumes automatically when the server is reachable."
                 + (transfer.bytes > 0 ? " (\(Fmt.bytesFixed(transfer.bytes)) done)" : "")
         case .completed:
             let elapsed = (transfer.finished ?? Date()).timeIntervalSince(transfer.started)

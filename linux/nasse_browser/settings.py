@@ -84,6 +84,7 @@ DEFAULTS = {
     "vpn_needs_key_password": False,
     "vpn_remotes": "",
     "vpn_disconnect_on_quit": True,
+    "vpn_use_server_login": False,  # VPN login = the server's username/password
     "hide_enabled": True,
     "hide_patterns": DEFAULT_HIDE_PATTERNS,
     "quick_search": True,

@@ -1,4 +1,4 @@
-"""OpenVPN before the NAS: started through the root-owned helper (set up once with pkexec) and
+"""OpenVPN before the server: started through the root-owned helper (set up once with pkexec) and
 followed through openvpn's management socket (state, addresses, traffic, log, login prompts)."""
 from __future__ import annotations
 
@@ -127,6 +127,13 @@ class VPNManager(QObject):
         return self.settings.get("vpn_enabled")
 
     @property
+    def uses_server_login(self) -> bool:
+        return self.settings.get("vpn_use_server_login")
+
+    def vpn_username(self) -> str:
+        return self.settings.server().username if self.uses_server_login else self.settings.get("vpn_username")
+
+    @property
     def is_up(self) -> bool:
         return self.state == CONNECTED
 
@@ -135,7 +142,7 @@ class VPNManager(QObject):
         return self.enabled and self.state in (FAILED, RECONNECTING, DISCONNECTED)
 
     def state_text(self) -> str:
-        return {OFF: "Off", NOT_NEEDED: "Not needed: the NAS answers without it", DISCONNECTED: "Disconnected",
+        return {OFF: "Off", NOT_NEEDED: "Not needed: the server answers without it", DISCONNECTED: "Disconnected",
                 CONNECTING: self.step or "Connecting…", CONNECTED: "Connected",
                 RECONNECTING: self.step or "Reconnecting…", FAILED: f"Failed: {self.error}"}[self.state]
 
@@ -240,8 +247,10 @@ class VPNManager(QObject):
                 pass
         if not CONFIG_FILE.exists():
             raise VPNError("No VPN config chosen. Choose an .ovpn file in Settings → VPN.")
-        if st.get("vpn_needs_login") and not st.get("vpn_username"):
-            raise VPNError("This VPN needs a username and password. Enter them in Settings → VPN.")
+        if st.get("vpn_needs_login") and not self.vpn_username():
+            raise VPNError("The VPN uses the server login, but no server username is set (Settings → Server)."
+                           if self.uses_server_login else
+                           "This VPN needs a username and password. Enter them in Settings → VPN.")
 
         step("Connecting the VPN…")
         self._done.clear()
@@ -291,13 +300,13 @@ class VPNManager(QObject):
         return self.helper_installed and not self.helper_status.startswith(f"nasse-browser vpn-helper {HELPER_VERSION};")
 
     def auto_connect_blocking(self, host: str, port: int) -> bool:
-        """Worker thread. The NAS stopped answering: if the VPN is on but not up, try bringing it
+        """Worker thread. The server stopped answering: if the VPN is on but not up, try bringing it
         up (at most every 30 seconds). Returns True if it came up."""
         now = time.monotonic()
         if not self.enabled or self.is_up or self.state == CONNECTING or now - getattr(self, "_last_auto", 0) < 30:
             return False
         self._last_auto = now
-        applog.log.add_threadsafe(INFO, "VPN", "The NAS isn't answering: connecting the VPN")
+        applog.log.add_threadsafe(INFO, "VPN", "The server isn't answering: connecting the VPN")
         try:
             self.ensure_connected_blocking(host, port)
         except VPNError:
@@ -428,12 +437,12 @@ class VPNManager(QObject):
             self._finish(msg)
             self._set(FAILED, error=msg)
         elif "'Auth'" in request:
-            user = self.settings.get("vpn_username")
+            user = self.vpn_username()
             if not user:
                 self._finish("This VPN needs a username and password. Enter them in Settings → VPN.")
                 c.send("signal SIGTERM")
                 return
-            password = self.passwords.read_secret("vpn-password")
+            password = self.passwords.read() if self.uses_server_login else self.passwords.read_secret("vpn-password")
             c.send(f'username "Auth" {_quote(user)}')
             c.send(f'password "Auth" {_quote(password)}')
         elif "'Private Key'" in request:

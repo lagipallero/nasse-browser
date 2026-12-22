@@ -310,7 +310,7 @@ class TransferManager(QObject):
     # ---------------------------------------------------------------- lost connections
 
     def _handle_failure(self, t: Transfer, message: str, retry_if_reachable: bool = False) -> None:
-        """If the NAS can't be reached, wait for it and resume; otherwise it's a real failure."""
+        """If the server can't be reached, wait for it and resume; otherwise it's a real failure."""
         if not t.running:
             return
         if t.cancel_requested:
@@ -622,7 +622,7 @@ class TransferRow(QFrame):
                 s += "\n" + t.current_file
             return s
         if t.status == WAITING:
-            return "Connection lost. Resumes automatically when the NAS is reachable." + \
+            return "Connection lost. Resumes automatically when the server is reachable." + \
                 (f" ({fmt_bytes_fixed(t.bytes)} done)" if t.bytes > 0 else "")
         if t.status == COMPLETED:
             elapsed = (t.finished or time.time()) - t.started

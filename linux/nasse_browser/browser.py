@@ -234,7 +234,7 @@ class BrowserWindow(QMainWindow):
         icon = QLabel()
         icon.setPixmap(theme_icon("edit-find", QStyle.SP_FileDialogContentsView).pixmap(16, 16))
         self.search_field = QLineEdit()
-        self.search_field.setPlaceholderText("Filter by name · Enter: Deep Search the whole NAS · Esc: close")
+        self.search_field.setPlaceholderText("Filter by name · Enter: Deep Search the whole server · Esc: close")
         self.search_field.setClearButtonEnabled(True)
         close = QToolButton()
         close.setIcon(theme_icon("window-close", QStyle.SP_TitleBarCloseButton))
@@ -341,7 +341,7 @@ class BrowserWindow(QMainWindow):
         tb.addAction(self.a_new_folder)
         tb.addAction(self.a_delete)
         tb.addAction(self.a_transfers)
-        self.a_deep.setToolTip("Deep Search the whole NAS (Ctrl+Shift+F). To filter the list, just start typing.")
+        self.a_deep.setToolTip("Deep Search the whole server (Ctrl+Shift+F). To filter the list, just start typing.")
 
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
@@ -378,7 +378,7 @@ class BrowserWindow(QMainWindow):
             note = "\n\nTrying again automatically…" if self.conn.retrying else ""
             self.placeholder.setText(f"<b>Can’t Connect</b><br><br>{self.conn.error}{note}".replace("\n", "<br>"))
         elif state == NOT_CONFIGURED:
-            self.placeholder.setText("<b>No Server Configured</b><br><br>Enter your NAS address and login in Settings.")
+            self.placeholder.setText("<b>No Server Configured</b><br><br>Enter your server address and login in Settings.")
         if not connected:
             self.model.reset()
         for a in (self.a_new_folder, self.a_upload, self.a_upload_dir, self.a_refresh, self.a_quick, self.a_deep,
@@ -435,7 +435,7 @@ class BrowserWindow(QMainWindow):
                 m.addAction("Disconnect VPN", vpn.disconnect)
             else:
                 m.addAction("Connect VPN", lambda: c.connect()).setEnabled(vpn.enabled)
-            m.addSection("NAS")
+            m.addSection("Server")
         offline = c.is_connected and not c.reachable
         state = {CONNECTED: "Connected", CONNECTING: "Connecting…", FAILED: "Not connected",
                  NOT_CONFIGURED: "No server configured"}[c.state]
@@ -510,11 +510,11 @@ class BrowserWindow(QMainWindow):
             self.status_label.setText("")
             return
         if self.tm.waiting_for_connection:
-            self.status_label.setText("Connection to the NAS lost. Transfers resume automatically when it’s back.")
+            self.status_label.setText("Connection to the server lost. Transfers resume automatically when it’s back.")
             self.status_label.setStyleSheet("color: #dc2626;")
             return
         if not self.conn.reachable:
-            self.status_label.setText("The NAS isn’t answering. Checking again every few seconds…")
+            self.status_label.setText("The server isn’t answering. Checking again every few seconds…")
             self.status_label.setStyleSheet("color: #dc2626;")
             return
         sel = self.selected()
@@ -527,7 +527,7 @@ class BrowserWindow(QMainWindow):
         if q and not sel:
             n = self._count_matches(QModelIndex())
             self.status_label.setText(f"{n} match{'es' if n != 1 else ''} for “{self.search_field.text().strip()}” "
-                                      "in opened folders · Enter searches the whole NAS")
+                                      "in opened folders · Enter searches the whole server")
         elif not sel:
             n = self.proxy.rowCount()
             self.status_label.setText(f"{n} item{'s' if n != 1 else ''} in {self.conn.server.url}")
@@ -676,7 +676,7 @@ class BrowserWindow(QMainWindow):
 
     def expand_tree(self, node: Node | None) -> None:
         """Expands a folder and all folders inside it, listing unopened ones level by level,
-        and stops after EXPAND_LIMIT folders so a huge NAS isn't crawled by accident."""
+        and stops after EXPAND_LIMIT folders so a huge server isn't crawled by accident."""
         self._expand_generation += 1
         gen = self._expand_generation
         state = {"listed": 0}

@@ -39,7 +39,8 @@ nasse-browser can connect an OpenVPN tunnel before it connects to the NAS (Setti
 
 1. Install openvpn with Homebrew: `brew install openvpn`.
 2. In Settings → VPN, choose your `.ovpn` file. Certificate and key files it refers to are read from the same
-   folder and embedded. Enter the VPN login if it needs one; it's kept in the Keychain.
+   folder and embedded. Enter the VPN login if it needs one (it's kept in the Keychain), or tick **Use the same
+   username and password as the server login**.
 3. Click **Set Up VPN Helper…** once and enter your password.
 4. Turn on **Connect to a VPN before connecting to the NAS**. Choose **Always**, or **Only when the NAS can't be
    reached without it**, which skips the VPN at home or when another VPN client is already connected.
