@@ -79,6 +79,14 @@ struct BrowserView: View {
                     Button("Settings…") { openSettings() }
                 }
             }
+        case .disconnected:
+            ContentUnavailableView {
+                Label("Disconnected", systemImage: "bolt.horizontal.circle")
+            } description: {
+                Text("You disconnected from \(app.settings.displayName). nasse-browser doesn’t reconnect by itself until you connect again.")
+            } actions: {
+                Button("Connect") { Task { await app.connect() } }
+            }
         case .connected:
             EmptyView()
         }
@@ -130,7 +138,7 @@ struct BrowserView: View {
         case .connected: .green
         case .connecting: .orange
         case .failed: .red
-        case .notConfigured: .gray
+        case .notConfigured, .disconnected: .gray
         }
     }
 
@@ -207,13 +215,14 @@ struct ConnectionStatusPill: View {
     }
 
     private var color: Color {
+        if app.connection == .disconnected { return .gray }
         if unreachable { return .red }
         if vpn.problem { return .orange }
         return switch app.connection {
         case .connected: .green
         case .connecting: .yellow
         case .failed: .red
-        case .notConfigured: .gray
+        case .notConfigured, .disconnected: .gray
         }
     }
 
@@ -226,6 +235,7 @@ struct ConnectionStatusPill: View {
         case .connecting: return "Connecting to \(host)…"
         case .failed: return "\(host) · not connected"
         case .notConfigured: return "No server"
+        case .disconnected: return "\(host) · disconnected"
         }
     }
 
@@ -315,6 +325,7 @@ struct ConnectionStatusPill: View {
         case .connecting: "Connecting…"
         case .failed: "Not connected"
         case .notConfigured: "No server configured"
+        case .disconnected: "Disconnected"
         }
     }
 

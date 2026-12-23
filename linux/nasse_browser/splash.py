@@ -7,7 +7,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QStackedLayout,
                                QVBoxLayout, QWidget)
 
-from .connection import CONNECTED, CONNECTING, FAILED, NOT_CONFIGURED, Connection
+from .connection import CONNECTED, CONNECTING, DISCONNECTED, FAILED, NOT_CONFIGURED, Connection
 from .util import RESOURCES
 
 
@@ -131,7 +131,7 @@ class Splash(QWidget):
             if self.isVisible():
                 self.raise_()
                 self.activateWindow()
-        elif state in (CONNECTED, NOT_CONFIGURED) and self.isVisible():
+        elif state in (CONNECTED, NOT_CONFIGURED, DISCONNECTED) and self.isVisible():
             # Stay up for a moment so a fast connection doesn't just flicker.
             wait = max(0, 700 - (self._shown.elapsed() if self._shown.isValid() else 700))
             QTimer.singleShot(wait, self._done)

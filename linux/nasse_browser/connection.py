@@ -14,6 +14,8 @@ from .vpn import VPNManager
 from .util import REMOTE, on_main, rfs, run_async, url_encode_path
 
 NOT_CONFIGURED, CONNECTING, CONNECTED, FAILED = "not_configured", "connecting", "connected", "failed"
+# Disconnected on request: the only state the app doesn't reconnect from by itself.
+DISCONNECTED = "disconnected"
 
 CONNECT_TIMEOUT = 10   # first answer from the server
 PROBE_TIMEOUT = 6      # live status checks
@@ -72,6 +74,9 @@ class Connection(QObject):
         self.busy = False
         # Set by the transfer manager: True while a transfer moved data in the last seconds.
         self.data_flowing = lambda: False
+        # Also set by the transfer manager: how many transfers are active, and stopping them all.
+        self.active_transfers = lambda: 0
+        self.cancel_transfers = lambda: None
         self.last_check: float | None = None
         self._attempt = 0
         self._probing = False
@@ -227,6 +232,23 @@ class Connection(QObject):
         applog.log.error(message + " (reconnecting automatically)", "rclone")
         self._set_state(FAILED)
         self._retry.start(2000)       # the connection is handled by the app, always
+
+    def disconnect(self) -> None:
+        """Disconnects the server and the VPN on request, and stays disconnected (no automatic
+        reconnecting) until Connect, a changed server saved in Settings, or the next launch.
+        Stops running transfers."""
+        self._attempt += 1                 # a connection still in progress is dropped
+        self._retry.stop()
+        self._health.stop()
+        self.cancel_transfers()
+        with self._stream_lock:
+            self._stream_base = None
+        self.daemon.stop()
+        self.vpn.disconnect()
+        self.error, self.retrying, self.busy, self.latency_ms = "", False, False, None
+        self._set_state(DISCONNECTED)
+        applog.log.info(f"Disconnected from {self.server.url} (and the VPN), as asked. "
+                        "Not reconnecting until you connect again.")
 
     def shutdown(self) -> None:
         self._health.stop()

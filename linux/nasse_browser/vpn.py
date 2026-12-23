@@ -154,6 +154,14 @@ class VPNManager(QObject):
         return self.settings.server().username if self.uses_server_login else self.settings.get("vpn_username")
 
     @property
+    def server_name(self) -> str | None:
+        """The VPN server's name from the config (e.g. vpn.example.com), else the address it connected to."""
+        first = (self.settings.get("vpn_remotes") or "").split(",")[0].split()
+        if first:
+            return first[0]
+        return self.server.split(":")[0] if self.server else None
+
+    @property
     def is_up(self) -> bool:
         return self.state == CONNECTED
 

@@ -122,6 +122,8 @@ final class AppModel: ObservableObject {
         case connecting
         case connected
         case failed(String)
+        /// Disconnected on request: the only state the app doesn't reconnect from by itself.
+        case disconnected
     }
 
     @Published private(set) var settings: ServerSettings
@@ -191,6 +193,25 @@ final class AppModel: ObservableObject {
         }
         Keychain.savePassword(password)
         Task { await connect(password: password) }
+    }
+
+    /// Disconnects the server and the VPN on request, and stays disconnected (no automatic
+    /// reconnecting) until Connect, a changed server saved in Settings, or the next launch.
+    /// Stops running transfers.
+    func disconnect() {
+        connectAttempt += 1                      // a connection still in progress is dropped
+        retryTask?.cancel()
+        retryTask = nil
+        healthTask?.cancel()
+        healthTask = nil
+        TransferManager.shared.cancelAll()
+        streamServer = nil
+        daemon.stop()
+        VPNManager.shared.disconnect()
+        connection = .disconnected
+        serverBusy = false
+        latencyMs = nil
+        AppLog.shared.add(.info, .app, "Disconnected from \(settings.url) (and the VPN), as asked. Not reconnecting until you connect again.")
     }
 
     /// How long the first answer from the server may take before connecting counts as failed.

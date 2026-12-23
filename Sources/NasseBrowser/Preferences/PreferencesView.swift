@@ -88,6 +88,8 @@ struct PreferencesView: View {
 private struct PrefFooter: View {
     @EnvironmentObject private var model: PreferencesModel
     @ObservedObject private var app = AppModel.shared
+    @ObservedObject private var vpn = VPNManager.shared
+    @ObservedObject private var transfers = TransferManager.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -96,6 +98,14 @@ private struct PrefFooter: View {
             HStack(alignment: .firstTextBaseline) {
                 statusView
                 Spacer()
+                if app.connection == .disconnected {
+                    Button("Connect") { Task { await app.connect() } }
+                        .help("Connect to the server (and the VPN, if it's used)")
+                } else {
+                    Button("Disconnect", action: disconnect)
+                        .help("Disconnect the server and the VPN. nasse-browser stays disconnected until you connect again.")
+                        .disabled(app.connection == .notConfigured && !vpn.isUp)
+                }
                 Button("Revert") { model.load() }
                     .disabled(!model.isDirty)
                 // Saving is all it takes: the app connects with the new settings by itself.
@@ -117,17 +127,42 @@ private struct PrefFooter: View {
         NSApp.activate()
     }
 
+    private func disconnect() {
+        let active = transfers.activeCount
+        if active > 0 {
+            let alert = NSAlert()
+            alert.messageText = "\(active) transfer\(active == 1 ? " is" : "s are") still running."
+            alert.informativeText = "Disconnecting stops \(active == 1 ? "it" : "them")."
+            alert.addButton(withTitle: "Disconnect")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        app.disconnect()
+    }
+
+    /// " via vpn.example.com" while the VPN is up.
+    private var via: String {
+        vpn.isUp ? " via \(vpn.serverName ?? "the VPN")" : ""
+    }
+
     @ViewBuilder private var statusView: some View {
+        let name = app.settings.displayName
         switch app.connection {
         case .notConfigured:
             Label("Not configured", systemImage: "circle.dashed").foregroundStyle(.secondary)
+        case .disconnected:
+            Label("Disconnected", systemImage: "bolt.horizontal.circle").foregroundStyle(.secondary)
         case .connecting:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
                 Text("Connecting…").foregroundStyle(.secondary)
             }
+        case .connected where !app.serverReachable || transfers.waitingForConnection:
+            Label("\(name) isn’t answering\(vpn.isUp ? " (the VPN\(vpn.serverName.map { " to \($0)" } ?? "") is up)" : ""). Reconnecting automatically…",
+                  systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
         case .connected:
-            Label("Connected to \(app.settings.displayName)", systemImage: "checkmark.circle.fill")
+            Label("Connected to \(name)\(via)", systemImage: vpn.isUp ? "lock.shield.fill" : "checkmark.circle.fill")
                 .foregroundStyle(.green)
         case .failed(let msg):
             Label(msg, systemImage: "xmark.octagon.fill")

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFil
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QRadioButton,
                                QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
-from .connection import CONNECTED, CONNECTING, FAILED, Connection
+from .connection import CONNECTED, CONNECTING, DISCONNECTED, FAILED, NOT_CONFIGURED, Connection
 from .settings import VENDORS, ServerSettings, Settings, detect_player
 from .util import DEFAULT_HIDE_PATTERNS, run_async
 from .vpn import VPNError
@@ -42,12 +42,15 @@ class SettingsDialog(QDialog):
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.disconnect_button = QPushButton("Disconnect")
+        self.disconnect_button.clicked.connect(self._disconnect_clicked)
         revert = QPushButton("Revert")
         self.save = QPushButton("Save")   # the app connects with the new settings by itself
         self.save.setDefault(True)
         self.save.setAutoDefault(True)
         row = QHBoxLayout()
         row.addWidget(self.status, 1)
+        row.addWidget(self.disconnect_button)
         row.addWidget(revert)
         row.addWidget(self.save)
         revert.clicked.connect(self._revert)
@@ -62,6 +65,8 @@ class SettingsDialog(QDialog):
         lay.addLayout(row)
         self._fit(tabs)
         conn.state_changed.connect(self._status)
+        conn.health_changed.connect(self._status)
+        conn.vpn.changed.connect(self._status)
         self._load_server()
         self._status()
 
@@ -203,11 +208,39 @@ class SettingsDialog(QDialog):
             self.saved_and_connecting.emit()
         self.close()
 
+    def _disconnect_clicked(self) -> None:
+        c = self.conn
+        if c.state == DISCONNECTED:
+            c.connect()
+            return
+        n = c.active_transfers()
+        if n and QMessageBox.question(
+                self, "Disconnect", f"{n} transfer{' is' if n == 1 else 's are'} still running. "
+                f"Disconnecting stops {'it' if n == 1 else 'them'}.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+            return
+        c.disconnect()
+
     def _status(self, *_) -> None:
-        st = self.conn.state
-        if st == CONNECTED:
-            self.status.setText(f"✔ Connected to {self.conn.server.display_name}")
+        c, vpn = self.conn, self.conn.vpn
+        st = c.state
+        name = c.server.display_name
+        self.disconnect_button.setText("Connect" if st == DISCONNECTED else "Disconnect")
+        self.disconnect_button.setToolTip(
+            "Connect to the server (and the VPN, if it's used)" if st == DISCONNECTED else
+            "Disconnect the server and the VPN. nasse-browser stays disconnected until you connect again.")
+        self.disconnect_button.setEnabled(st != NOT_CONFIGURED or vpn.is_up)
+        if st == CONNECTED and not c.reachable:
+            up = f" (the VPN{' to ' + vpn.server_name if vpn.server_name else ''} is up)" if vpn.is_up else ""
+            self.status.setText(f"⚠ {name} isn't answering{up}. Reconnecting automatically…")
+            self.status.setStyleSheet("color: #dc2626;")
+        elif st == CONNECTED:
+            via = f" via {vpn.server_name or 'the VPN'}" if vpn.is_up else ""
+            self.status.setText(f"{'🔒' if vpn.is_up else '✔'} Connected to {name}{via}")
             self.status.setStyleSheet("color: #16a34a;")
+        elif st == DISCONNECTED:
+            self.status.setText("Disconnected")
+            self.status.setStyleSheet("")
         elif st == CONNECTING:
             self.status.setText("Connecting…")
             self.status.setStyleSheet("")

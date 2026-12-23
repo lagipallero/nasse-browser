@@ -140,6 +140,8 @@ class TransferManager(QObject):
         self._monitor_busy = False
         conn.server_unreachable.connect(self._pause_stalled)
         conn.data_flowing = self.moving_data
+        conn.active_transfers = lambda: self.active_count
+        conn.cancel_transfers = self.cancel_all
 
     # ---------------------------------------------------------------- totals
 

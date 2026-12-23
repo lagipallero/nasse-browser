@@ -56,6 +56,12 @@ final class VPNManager: ObservableObject {
     var configName: String { defaults.string(forKey: PrefKey.vpnConfigName) ?? "" }
     var hasConfig: Bool { FileManager.default.fileExists(atPath: Self.configURL.path) }
     var isUp: Bool { state == .connected }
+    /// The VPN server's name from the config (e.g. vpn.example.com), else the address it connected to.
+    var serverName: String? {
+        let first = (defaults.string(forKey: PrefKey.vpnRemotes) ?? "").split(separator: ",").first
+        if let host = first?.split(separator: " ").first, !host.isEmpty { return String(host) }
+        return server?.split(separator: ":").first.map(String.init)
+    }
 
     /// "Use the same username and password as the server login".
     var usesServerLogin: Bool { defaults.bool(forKey: PrefKey.vpnUseServerLogin) }

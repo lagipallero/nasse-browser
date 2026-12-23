@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QGraphicsOpacityEffect, QAbstractItemView, QCheck
                                QStyle, QToolBar, QToolButton, QTreeView, QVBoxLayout, QWidget)
 
 from . import applog
-from .connection import CONNECTED, CONNECTING, FAILED, NOT_CONFIGURED, PROBE_INTERVAL, PROBE_TIMEOUT, Connection
+from .connection import CONNECTED, CONNECTING, DISCONNECTED, FAILED, NOT_CONFIGURED, PROBE_INTERVAL, PROBE_TIMEOUT, Connection
 from .icons import theme_icon
 from .model import DATE, KIND, MIME_REMOTE, NAME, SIZE, FilterProxy, Node, RemoteModel
 from .rclone import RcError
@@ -362,10 +362,14 @@ class BrowserWindow(QMainWindow):
     def _on_state(self, state: str) -> None:
         connected = state == CONNECTED
         self.tree.setVisible(connected)
-        self.placeholder.setVisible(state in (FAILED, NOT_CONFIGURED))
-        self.placeholder_buttons.setVisible(state in (FAILED, NOT_CONFIGURED))
-        self.try_again.setVisible(state == FAILED)
-        if state == FAILED:
+        self.placeholder.setVisible(state in (FAILED, NOT_CONFIGURED, DISCONNECTED))
+        self.placeholder_buttons.setVisible(state in (FAILED, NOT_CONFIGURED, DISCONNECTED))
+        self.try_again.setVisible(state in (FAILED, DISCONNECTED))
+        self.try_again.setText("Connect" if state == DISCONNECTED else "Try Again")
+        if state == DISCONNECTED:
+            self.placeholder.setText(f"<b>Disconnected</b><br><br>You disconnected from {self.conn.server.display_name}. "
+                                     "nasse-browser doesn’t reconnect by itself until you connect again.")
+        elif state == FAILED:
             note = "\n\nTrying again automatically…" if self.conn.retrying else ""
             self.placeholder.setText(f"<b>Can’t Connect</b><br><br>{self.conn.error}{note}".replace("\n", "<br>"))
         elif state == NOT_CONFIGURED:
@@ -392,7 +396,9 @@ class BrowserWindow(QMainWindow):
         offline = c.is_connected and (not c.reachable or self.tm.waiting_for_connection)
         if c.vpn.is_up:
             host = "🔒 " + host            # connected through the VPN
-        if offline:
+        if c.state == DISCONNECTED:
+            color, text = "#9ca3af", f"{host} · disconnected"
+        elif offline:
             color, text = "#dc2626", f"{host} · offline"
         elif c.vpn.problem and c.state != FAILED:
             color, text = "#d97706", f"{host} · VPN: {c.vpn.state_text()}"
@@ -442,7 +448,7 @@ class BrowserWindow(QMainWindow):
             m.addSection("Server")
         offline = c.is_connected and not c.reachable
         state = {CONNECTED: "Connected", CONNECTING: "Connecting…", FAILED: "Not connected",
-                 NOT_CONFIGURED: "No server configured"}[c.state]
+                 NOT_CONFIGURED: "No server configured", DISCONNECTED: "Disconnected"}[c.state]
         if offline:
             state = "Server not responding (offline)"
         rows = [state, f"Server: {c.server.url if c.server.is_complete else '—'}",

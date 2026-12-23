@@ -68,7 +68,7 @@ final class SplashController {
 
         subscription = AppModel.shared.$connection.sink { [weak self] state in
             switch state {
-            case .connected, .notConfigured:
+            case .connected, .notConfigured, .disconnected:
                 self?.dismiss()
             case .failed:
                 // Show the error and its buttons; take keyboard focus so Return = Try Again.
