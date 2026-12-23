@@ -1,2 +1,2 @@
 """nasse-browser: a WebDAV file browser built on rclone."""
-__version__ = "1.1"
+__version__ = "1.2"
