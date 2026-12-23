@@ -31,14 +31,35 @@ class SettingsDialog(QDialog):
     def __init__(self, conn: Connection, settings: Settings, parent=None) -> None:
         super().__init__(parent)
         self.conn, self.settings = conn, settings
+        self._saved_password: str | None = None    # the stored server password, once read
         self.setWindowTitle("Settings — nasse-browser")
         tabs = QTabWidget()
         tabs.addTab(self._server_tab(), "Server")
         tabs.addTab(self._vpn_tab(), "VPN")
         tabs.addTab(self._browser_tab(), "Browser")
         tabs.addTab(self._transfers_tab(), "Transfers")
+        # Below the tabs, so it's there whichever tab is open: status, Revert and Save.
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        revert = QPushButton("Revert")
+        self.save = QPushButton("Save")   # the app connects with the new settings by itself
+        self.save.setDefault(True)
+        self.save.setAutoDefault(True)
+        row = QHBoxLayout()
+        row.addWidget(self.status, 1)
+        row.addWidget(revert)
+        row.addWidget(self.save)
+        revert.clicked.connect(self._revert)
+        self.save.clicked.connect(self._save)
+        for field in (self.nickname, self.username, self.password):   # (address fields: see _server_tab)
+            field.textChanged.connect(self._preview)
+        self.vendor.currentIndexChanged.connect(self._preview)
+        self.self_signed.toggled.connect(self._preview)
+
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
+        lay.addLayout(row)
         self._fit(tabs)
         conn.state_changed.connect(self._status)
         self._load_server()
@@ -110,24 +131,14 @@ class SettingsDialog(QDialog):
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        revert = QPushButton("Revert")
-        self.save = QPushButton("Save")   # the app connects with the new settings by itself
-        self.save.setDefault(True)
-        row = QHBoxLayout()
-        row.addWidget(self.status, 1)
-        row.addWidget(revert)
-        row.addWidget(self.save)
-
         lay = QVBoxLayout(w)
         for box in (conn_box, login_box, sec_box):
             lay.addWidget(box)
-        lay.addLayout(row)
+        lay.addStretch()
 
         for field in (self.host, self.port, self.path):
             field.textChanged.connect(self._preview)
         self.scheme.currentIndexChanged.connect(self._preview)
-        revert.clicked.connect(self._load_server)
-        self.save.clicked.connect(self._save)
         return w
 
     def _draft(self) -> ServerSettings:
@@ -148,14 +159,28 @@ class SettingsDialog(QDialog):
         self.vendor.setCurrentIndex(max(0, idx))
         self.self_signed.setChecked(s.allow_self_signed)
         self.password.setText("")
+        self._saved_password = None
         self.password.setPlaceholderText("loading…")
         run_async(self.conn.passwords.read, self._password_loaded)
         self._preview()
 
     def _password_loaded(self, pw: str) -> None:
+        self._saved_password = pw
         if not self.password.text():
             self.password.setText(pw)
         self.password.setPlaceholderText("")
+
+    def _server_changed(self) -> bool:
+        if self._draft() != self.settings.server().normalized():
+            return True
+        return self._saved_password is not None and self.password.text() != self._saved_password
+
+    def _revert(self) -> None:
+        self._load_server()
+        run_async(lambda: (self.conn.passwords.read_secret("vpn-password"),
+                           self.conn.passwords.read_secret("vpn-key-password")),
+                  lambda pw: (self.vpn_pass.setText(pw[0]), self.vpn_keypass.setText(pw[1])))
+        self.vpn_user.setText(self.settings.get("vpn_username"))
 
     def _preview(self) -> None:
         d = self._draft()
@@ -163,11 +188,19 @@ class SettingsDialog(QDialog):
         self.port.setPlaceholderText("443 (Synology: 5006)" if https else "80 (Synology: 5005)")
         self.self_signed.setEnabled(https)
         self.preview.setText(f"Connects to {d.url}" if d.is_complete else "")
-        self.save.setEnabled(d.is_complete)
+        if hasattr(self, "save"):
+            # Changed server settings need an address; the other tabs can always be saved.
+            self.save.setEnabled(d.is_complete or not self._server_changed())
 
     def _save(self) -> None:
-        self.conn.save_and_connect(self._draft(), self.password.text())
-        self.saved_and_connecting.emit()
+        """Saves everything. Only a change to the server settings reconnects (the app does that by itself)."""
+        self.settings.set("vpn_username", self.vpn_user.text().strip())
+        secrets = (self.vpn_pass.text(), self.vpn_keypass.text())
+        run_async(lambda: (self.conn.passwords.save_secret("vpn-password", secrets[0]),
+                           self.conn.passwords.save_secret("vpn-key-password", secrets[1])))
+        if self._server_changed():
+            self.conn.save_and_connect(self._draft(), self.password.text())
+            self.saved_and_connecting.emit()
         self.close()
 
     def _status(self, *_) -> None:

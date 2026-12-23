@@ -5,7 +5,69 @@ import UniformTypeIdentifiers
 // Each tab is a plain stack sized to its content (no scrolling list), so the Settings
 // window grows to fit whichever tab is selected.
 
+/// What the Settings window edits before Save: the server settings and the passwords. (The other
+/// options apply as soon as they're changed.) Shared by all tabs, so Save is on every tab.
+@MainActor
+final class PreferencesModel: ObservableObject {
+    static let shared = PreferencesModel()
+
+    @Published var draft = ServerSettings()
+    @Published var password = ""
+    @Published var vpnPassword = ""
+    @Published var vpnKeyPassword = ""
+    private var savedPassword = ""
+    private var savedVPNPassword = ""
+    private var savedVPNKeyPassword = ""
+    private(set) var loaded = false
+    private var app: AppModel { .shared }
+
+    func load() {
+        draft = app.settings
+        password = Keychain.readPassword()
+        savedPassword = password
+        vpnPassword = Keychain.readSecret(account: "vpn-password")
+        vpnKeyPassword = Keychain.readSecret(account: "vpn-key-password")
+        savedVPNPassword = vpnPassword
+        savedVPNKeyPassword = vpnKeyPassword
+        loaded = true
+    }
+
+    private var serverChanged: Bool {
+        var s = draft
+        s.normalize()
+        return s != app.settings || password != savedPassword
+    }
+
+    var isDirty: Bool {
+        loaded && (serverChanged || vpnPassword != savedVPNPassword || vpnKeyPassword != savedVPNKeyPassword)
+    }
+
+    /// False while changed server settings can't be saved yet (no address).
+    var canSave: Bool { !loaded || !serverChanged || draft.isComplete }
+
+    func saveVPNSecrets() {
+        guard loaded else { return }
+        Keychain.saveSecret(vpnPassword, account: "vpn-password")
+        Keychain.saveSecret(vpnKeyPassword, account: "vpn-key-password")
+        savedVPNPassword = vpnPassword
+        savedVPNKeyPassword = vpnKeyPassword
+    }
+
+    /// Saves everything. Only a change to the server settings reconnects (the app does that by itself).
+    func save() {
+        guard loaded else { return }
+        saveVPNSecrets()
+        if serverChanged {
+            app.save(draft, password: password)
+            savedPassword = password
+            draft = app.settings
+        }
+    }
+}
+
 struct PreferencesView: View {
+    @StateObject private var model = PreferencesModel.shared
+
     var body: some View {
         TabView {
             ServerPreferences()
@@ -16,6 +78,63 @@ struct PreferencesView: View {
                 .tabItem { Label("Browser", systemImage: "list.bullet.indent") }
             TransferPreferences()
                 .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
+        }
+        .environmentObject(model)
+        .onAppear { if !model.isDirty { model.load() } }   // fresh values, unless edits were left unsaved
+    }
+}
+
+/// Bottom row of every tab: the connection status, Revert and Save.
+private struct PrefFooter: View {
+    @EnvironmentObject private var model: PreferencesModel
+    @ObservedObject private var app = AppModel.shared
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Divider()
+            HStack(alignment: .firstTextBaseline) {
+                statusView
+                Spacer()
+                Button("Revert") { model.load() }
+                    .disabled(!model.isDirty)
+                // Saving is all it takes: the app connects with the new settings by itself.
+                Button("Save") {
+                    model.save()
+                    closeAndShowBrowser()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!model.canSave)
+            }
+        }
+    }
+
+    /// Closes Settings and brings the browser window forward; the connection result shows there.
+    private func closeAndShowBrowser() {
+        let settingsWindow = NSApp.keyWindow
+        openWindow(id: "browser")
+        settingsWindow?.close()
+        NSApp.activate()
+    }
+
+    @ViewBuilder private var statusView: some View {
+        switch app.connection {
+        case .notConfigured:
+            Label("Not configured", systemImage: "circle.dashed").foregroundStyle(.secondary)
+        case .connecting:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Connecting…").foregroundStyle(.secondary)
+            }
+        case .connected:
+            Label("Connected to \(app.settings.displayName)", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        case .failed(let msg):
+            Label(msg, systemImage: "xmark.octagon.fill")
+                .foregroundStyle(.red)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
         }
     }
 }
@@ -49,7 +168,10 @@ private struct PrefPage<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) { content }
+        VStack(alignment: .leading, spacing: 18) {
+            content
+            PrefFooter()
+        }
             .padding(20)
             .frame(width: 560, alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
@@ -63,11 +185,8 @@ private func fieldLabel(_ text: String) -> some View {
 // MARK: - Server
 
 struct ServerPreferences: View {
-    @ObservedObject private var app = AppModel.shared
-    @Environment(\.openWindow) private var openWindow
-    @State private var draft = ServerSettings()
-    @State private var password = ""
-    @State private var loaded = false
+    @EnvironmentObject private var model: PreferencesModel
+    private var draft: ServerSettings { model.draft }
 
     var body: some View {
         PrefPage {
@@ -75,13 +194,13 @@ struct ServerPreferences: View {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
                     GridRow {
                         fieldLabel("Nickname")
-                        TextField("Nickname", text: $draft.nickname, prompt: Text("optional, e.g. Home server"))
+                        TextField("Nickname", text: $model.draft.nickname, prompt: Text("optional, e.g. Home server"))
                             .labelsHidden()
                             .help("Shown in the browser window instead of the address")
                     }
                     GridRow {
                         fieldLabel("Protocol")
-                        Picker("Protocol", selection: $draft.scheme) {
+                        Picker("Protocol", selection: $model.draft.scheme) {
                             Text("HTTP").tag("http")
                             Text("HTTPS").tag("https")
                         }
@@ -91,24 +210,24 @@ struct ServerPreferences: View {
                     }
                     GridRow {
                         fieldLabel("Server address")
-                        TextField("Server address", text: $draft.host, prompt: Text("192.168.1.20 or nas.local"))
+                        TextField("Server address", text: $model.draft.host, prompt: Text("192.168.1.20 or nas.local"))
                             .labelsHidden()
                     }
                     GridRow {
                         fieldLabel("Port")
-                        TextField("Port", text: $draft.port,
+                        TextField("Port", text: $model.draft.port,
                                   prompt: Text(draft.scheme == "https" ? "443 (Synology: 5006)" : "80 (Synology: 5005)"))
                             .labelsHidden()
                             .frame(width: 200)
                     }
                     GridRow {
                         fieldLabel("WebDAV path")
-                        TextField("WebDAV path", text: $draft.path, prompt: Text("optional, e.g. /webdav"))
+                        TextField("WebDAV path", text: $model.draft.path, prompt: Text("optional, e.g. /webdav"))
                             .labelsHidden()
                     }
                     GridRow {
                         fieldLabel("Server type")
-                        Picker("Server type", selection: $draft.vendor) {
+                        Picker("Server type", selection: $model.draft.vendor) {
                             ForEach(ServerSettings.vendors, id: \.id) { v in
                                 Text(v.label).tag(v.id)
                             }
@@ -123,44 +242,21 @@ struct ServerPreferences: View {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
                     GridRow {
                         fieldLabel("Username")
-                        TextField("Username", text: $draft.username, prompt: Text("optional")).labelsHidden()
+                        TextField("Username", text: $model.draft.username, prompt: Text("optional")).labelsHidden()
                     }
                     GridRow {
                         fieldLabel("Password")
-                        SecureField("Password", text: $password, prompt: Text("stored in your Keychain")).labelsHidden()
+                        SecureField("Password", text: $model.password, prompt: Text("stored in your Keychain")).labelsHidden()
                     }
                 }
             }
 
             PrefSection(title: "Security",
                         footer: "Turn on if your server uses HTTPS with its own certificate. Only do this on a network you trust.") {
-                Toggle("Allow self-signed certificates", isOn: $draft.allowSelfSigned)
+                Toggle("Allow self-signed certificates", isOn: $model.draft.allowSelfSigned)
                     .disabled(draft.scheme != "https")
             }
-
-            HStack(alignment: .firstTextBaseline) {
-                statusView
-                Spacer()
-                Button("Revert") { load() }
-                    .disabled(!isDirty)
-                // Saving is all it takes: the app connects with the new settings by itself.
-                Button("Save") {
-                    app.save(draft, password: password)
-                    closeAndShowBrowser()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isComplete)
-            }
         }
-        .onAppear { if !loaded { load() } }
-    }
-
-    /// Closes Settings and brings the browser window forward; the connection result shows there.
-    private func closeAndShowBrowser() {
-        let settingsWindow = NSApp.keyWindow
-        openWindow(id: "browser")
-        settingsWindow?.close()
-        NSApp.activate()
     }
 
     private var previewURL: String {
@@ -169,38 +265,6 @@ struct ServerPreferences: View {
         return s.url
     }
 
-    private var isDirty: Bool {
-        var s = draft
-        s.normalize()
-        return s != app.settings
-    }
-
-    private func load() {
-        draft = app.settings
-        password = Keychain.readPassword()
-        loaded = true
-    }
-
-    @ViewBuilder private var statusView: some View {
-        switch app.connection {
-        case .notConfigured:
-            Label("Not configured", systemImage: "circle.dashed").foregroundStyle(.secondary)
-        case .connecting:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("Connecting…").foregroundStyle(.secondary)
-            }
-        case .connected:
-            Label("Connected to \(app.settings.displayName)", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
-        case .failed(let msg):
-            Label(msg, systemImage: "xmark.octagon.fill")
-                .foregroundStyle(.red)
-                .lineLimit(4)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-        }
-    }
 }
 
 // MARK: - Browser
@@ -294,9 +358,7 @@ struct VPNPreferences: View {
     @AppStorage(PrefKey.vpnNeedsKeyPassword) private var needsKeyPassword = false
     @AppStorage(PrefKey.vpnDisconnectOnQuit) private var disconnectOnQuit = true
     @AppStorage(PrefKey.vpnUseServerLogin) private var useServerLogin = false
-    @State private var password = ""
-    @State private var keyPassword = ""
-    @State private var secretsLoaded = false
+    @EnvironmentObject private var model: PreferencesModel
     @State private var message: String?
     @State private var messageIsError = false
     @State private var busy = false
@@ -339,14 +401,14 @@ struct VPNPreferences: View {
                             }
                             GridRow {
                                 fieldLabel("Password")
-                                SecureField("Password", text: $password).labelsHidden()
+                                SecureField("Password", text: $model.vpnPassword).labelsHidden()
                                     .onSubmit(saveSecrets)
                             }
                         }
                         if needsKeyPassword {
                             GridRow {
                                 fieldLabel("Key password")
-                                SecureField("Private key password", text: $keyPassword).labelsHidden()
+                                SecureField("Private key password", text: $model.vpnKeyPassword).labelsHidden()
                                     .onSubmit(saveSecrets)
                             }
                         }
@@ -398,14 +460,7 @@ struct VPNPreferences: View {
                 }
             }
         }
-        .onAppear {
-            if !secretsLoaded {
-                password = Keychain.readSecret(account: "vpn-password")
-                keyPassword = Keychain.readSecret(account: "vpn-key-password")
-                secretsLoaded = true
-            }
-            Task { await vpn.checkHelper() }
-        }
+        .onAppear { Task { await vpn.checkHelper() } }
         .onDisappear(perform: saveSecrets)
     }
 
@@ -420,11 +475,7 @@ struct VPNPreferences: View {
         "Creating a VPN tunnel needs administrator rights. The one-time setup asks for your password once, then installs a small helper and a private copy of openvpn owned by the system, and lets only your account start or stop the VPN without a password. Configs that would run scripts or load plugins are refused."
     }
 
-    private func saveSecrets() {
-        guard secretsLoaded else { return }
-        Keychain.saveSecret(password, account: "vpn-password")
-        Keychain.saveSecret(keyPassword, account: "vpn-key-password")
-    }
+    private func saveSecrets() { model.saveVPNSecrets() }
 
     private func chooseConfig() {
         let panel = NSOpenPanel()
