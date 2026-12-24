@@ -50,6 +50,12 @@ cp Resources/vpn-setup.sh "$APP/Contents/Resources/vpn-setup.sh"
 { echo "nasse-browser includes rclone $RV (https://rclone.org), used under the MIT licence:"; echo; cat "$TMP/rclone-LICENSE.txt"; } \
     > "$APP/Contents/Resources/rclone-LICENSE.txt"
 
+# Debug symbols contain the build folder's path, and with it the account name: leave them out.
+strip -S "$APP/Contents/MacOS/nasse-browser" "$APP/Contents/MacOS/vpn-helper"
+for b in nasse-browser vpn-helper; do
+    if LC_ALL=C grep -qaF "$HOME" "$APP/Contents/MacOS/$b"; then echo "$b still contains $HOME"; exit 1; fi
+done
+
 SIGN_ID="nasse-browser Local Signing"
 if security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGN_ID\""; then
     codesign --force --sign "$SIGN_ID" "$APP/Contents/MacOS/rclone"
