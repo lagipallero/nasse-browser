@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, Signal
 from . import applog
 from .applog import ERROR, INFO, WARNING
 from .util import CONFIG_DIR, RESOURCES, on_main, run_async
-from .vpn_helper import HELPER_VERSION, ConfigError, Prepared, modernize, prepare
+from .vpn_helper import HELPER_VERSION, ConfigError, Prepared, add_server_check, modernize, prepare
 
 OFF, NOT_NEEDED, DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING, FAILED = (
     "off", "not_needed", "disconnected", "connecting", "connected", "reconnecting", "failed")
@@ -182,22 +182,31 @@ class VPNManager(QObject):
 
     # ------------------------------------------------------------ config
 
-    def import_config(self, path: str) -> Prepared:
+    def import_config(self, path: str, confirm_server_check) -> Prepared:
         """Reads an .ovpn (and the certificate/key files it names), checks it, and keeps the
-        prepared copy in ~/.config/nasse-browser/vpn/."""
+        prepared copy in ~/.config/nasse-browser/vpn/. `confirm_server_check(name)` is asked whether
+        to add a check for that server name if the config has none."""
         text = Path(path).read_text(encoding="utf-8")
         prepared = prepare(text, os.path.dirname(os.path.abspath(path)))
+        config_text, check_note = prepared.text, ""
+        if prepared.missing_server_check:
+            name = prepared.suggested_server_name
+            if name and confirm_server_check(name):
+                config_text = add_server_check(config_text, name)
+                check_note = f"; added a server check: verify-x509-name {name} name"
+            else:
+                check_note = "; it has no server check"
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            f.write(prepared.text)
+            f.write(config_text)
         st = self.settings
         st.set("vpn_config_name", os.path.basename(path))
         st.set("vpn_needs_login", prepared.needs_credentials)
         st.set("vpn_needs_key_password", prepared.needs_key_password)
         st.set("vpn_remotes", ", ".join(prepared.remotes))
         applog.log.add(INFO, "VPN", f"Imported VPN config “{os.path.basename(path)}” (servers: {', '.join(prepared.remotes)})"
-                       + (f"; removed: {'; '.join(prepared.removed)}" if prepared.removed else ""))
+                       + (f"; removed: {'; '.join(prepared.removed)}" if prepared.removed else "") + check_note)
         return prepared
 
     # ------------------------------------------------------------ helper (one-time setup)
@@ -455,6 +464,12 @@ class VPNManager(QObject):
                 flags, msg = parts[1], parts[2]
                 level = ERROR if "F" in flags else WARNING if "W" in flags else INFO
                 applog.log.add(level, "VPN", msg)
+                if "VERIFY X509NAME ERROR" in msg:
+                    # openvpn would keep retrying until the timeout; say what's wrong instead.
+                    self._finish("The VPN server's name doesn't match the one the config expects (verify-x509-name), "
+                                 "so the connection was refused. If you're sure it's the right server, choose the "
+                                 ".ovpn file again in Settings → VPN and don't add the server check, or correct the "
+                                 "name in the file.")
         elif line.startswith(">PASSWORD:"):
             self._password(line[10:])
         elif line.startswith(">FATAL:"):

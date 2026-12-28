@@ -24,6 +24,8 @@ public enum OpenVPNConfig {
         public let removed: [String]
         /// "host port proto" of each `remote`, for display.
         public let remotes: [String]
+        /// Whether the config says how to recognise the VPN server.
+        public let serverCheck: ServerCheck
     }
 
     /// Run code or write/read files as root: never allowed.
@@ -285,6 +287,57 @@ public enum OpenVPNConfig {
         let text = modern.text
         let info = try validate(text)
         return Prepared(text: text, needsCredentials: info.needsCredentials, needsKeyPassword: needsKeyPassword,
-                        removed: removed, remotes: info.remotes)
+                        removed: removed, remotes: info.remotes, serverCheck: serverCheck(text))
+    }
+
+    // MARK: Server check
+
+    public enum ServerCheck: Equatable {
+        /// The config has a check, or doesn't use TLS as a client.
+        case notMissing
+        /// Any certificate from the config's CA is accepted. `suggestedName`: the server name to
+        /// check for, or nil if the config doesn't give a single host name (an IP, several servers).
+        case missing(suggestedName: String?)
+    }
+
+    /// The same options that openvpn accepts as a check ("No server certificate verification method…").
+    static let serverChecks: Set<String> = [
+        "verify-x509-name", "remote-cert-tls", "remote-cert-eku", "ns-cert-type", "peer-fingerprint",
+    ]
+
+    /// Expects a config that `prepare` has already cleaned up.
+    static func serverCheck(_ text: String) -> ServerCheck {
+        var isTLSClient = false
+        var hosts: Set<String> = []
+        var dataBlock: String?
+        for raw in text.components(separatedBy: .newlines) {
+            if let tag = blockTag(raw) {
+                if let open = dataBlock {
+                    if tag.closing && tag.name == open { dataBlock = nil }
+                } else if !tag.closing && tag.name != "connection" {
+                    if serverChecks.contains(tag.name) { return .notMissing }
+                    dataBlock = tag.name
+                }
+                continue
+            }
+            guard dataBlock == nil, let line = parse(raw) else { continue }
+            if serverChecks.contains(line.directive) { return .notMissing }
+            if line.directive == "client" || line.directive == "tls-client" { isTLSClient = true }
+            if line.directive == "remote", let host = line.args.first { hosts.insert(host.lowercased()) }
+        }
+        guard isTLSClient else { return .notMissing }
+        guard hosts.count == 1, let host = hosts.first, isHostName(host) else { return .missing(suggestedName: nil) }
+        return .missing(suggestedName: host)
+    }
+
+    /// A DNS name such as vpn.example.com, not an IP address.
+    static func isHostName(_ s: String) -> Bool {
+        s.range(of: #"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"#, options: .regularExpression) != nil
+            && s.range(of: #"^[0-9.]+$"#, options: .regularExpression) == nil
+    }
+
+    /// Makes openvpn refuse a server whose certificate isn't for `name`.
+    public static func addingServerCheck(_ text: String, name: String) -> String {
+        text + (text.hasSuffix("\n") ? "" : "\n") + "verify-x509-name \(name) name\n"
     }
 }

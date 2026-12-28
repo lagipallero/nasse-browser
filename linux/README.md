@@ -103,7 +103,8 @@ while the VPN is up.
 
 **Security:** the helper refuses configs that would run scripts, load plugins or read or write files. It runs the
 system's root-owned openvpn with `--script-security 1` and a management socket only your user may use. The VPN
-login is passed through that socket, never written to a file. **Known limitation:** VPN-pushed DNS servers aren't
+login is passed through that socket, never written to a file. If a config doesn't check the VPN server's
+identity, the import offers to add `verify-x509-name` with the server's host name. **Known limitation:** VPN-pushed DNS servers aren't
 applied, so reach the NAS by IP address.
 
 ## Where things are stored

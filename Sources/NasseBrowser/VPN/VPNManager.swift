@@ -93,20 +93,31 @@ final class VPNManager: ObservableObject {
 
     /// Reads a .ovpn file (and the certificate/key files it names), checks it, and keeps the
     /// prepared copy in Application Support. Returns what was found, for the settings tab.
+    /// `confirmServerCheck` is asked whether to add a check for the given server name if the config has none.
     @discardableResult
-    func importConfig(from url: URL) throws -> OpenVPNConfig.Prepared {
+    func importConfig(from url: URL, confirmServerCheck: (String) -> Bool) throws -> OpenVPNConfig.Prepared {
         let text = try String(contentsOf: url, encoding: .utf8)
         let prepared = try OpenVPNConfig.prepare(text, baseDirectory: url.deletingLastPathComponent())
+        var configText = prepared.text
+        var checkNote = ""
+        if case .missing(let suggested) = prepared.serverCheck {
+            if let name = suggested, confirmServerCheck(name) {
+                configText = OpenVPNConfig.addingServerCheck(configText, name: name)
+                checkNote = "; added a server check: verify-x509-name \(name) name"
+            } else {
+                checkNote = "; it has no server check"
+            }
+        }
         let dest = Self.configURL
         try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(prepared.text.utf8).write(to: dest, options: .atomic)
+        try Data(configText.utf8).write(to: dest, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
         defaults.set(url.lastPathComponent, forKey: PrefKey.vpnConfigName)
         defaults.set(prepared.needsCredentials, forKey: PrefKey.vpnNeedsLogin)
         defaults.set(prepared.needsKeyPassword, forKey: PrefKey.vpnNeedsKeyPassword)
         defaults.set(prepared.remotes.joined(separator: ", "), forKey: PrefKey.vpnRemotes)
         AppLog.shared.add(.info, .vpn, "Imported VPN config “\(url.lastPathComponent)” (servers: \(prepared.remotes.joined(separator: ", ")))"
-                          + (prepared.removed.isEmpty ? "" : "; removed: \(prepared.removed.joined(separator: "; "))"))
+                          + (prepared.removed.isEmpty ? "" : "; removed: \(prepared.removed.joined(separator: "; "))") + checkNote)
         return prepared
     }
 
@@ -337,6 +348,10 @@ final class VPNManager: ObservableObject {
             guard parts.count == 3 else { return }
             let level: AppLog.Level = parts[1].contains("F") ? .error : parts[1].contains("W") ? .warning : .info
             AppLog.shared.add(level, .vpn, parts[2])
+            if parts[2].contains("VERIFY X509NAME ERROR") {
+                // openvpn would keep retrying until the timeout; say what's wrong instead.
+                finishWait(.failure(VPNError("The VPN server's name doesn't match the one the config expects (verify-x509-name), so the connection was refused. If you're sure it's the right server, choose the .ovpn file again in Settings → VPN and don't add the server check, or correct the name in the file.")))
+            }
         } else if line.hasPrefix(">PASSWORD:") {
             password(String(line.dropFirst(10)))
         } else if line.hasPrefix(">FATAL:") {

@@ -383,16 +383,31 @@ class SettingsDialog(QDialog):
         if not path:
             return
         try:
-            p = self.conn.vpn.import_config(path)
+            p = self.conn.vpn.import_config(path, self._confirm_server_check)
             text = f"Imported. Server: {', '.join(p.remotes)}."
             if p.needs_credentials:
                 text += " This VPN needs a username and password (below)."
             if p.removed:
                 text += f" Removed (not used by nasse-browser): {'; '.join(p.removed)}."
+            if p.missing_server_check and not p.suggested_server_name:
+                text += (" This config doesn’t check the VPN server’s identity. Ask whoever runs the VPN for a "
+                         "config with verify-x509-name or remote-cert-tls.")
             QMessageBox.information(self, "VPN config", text)
         except Exception as e:  # noqa: BLE001 - shown to the user
             QMessageBox.warning(self, "VPN config", str(e))
         self._vpn_refresh()
+
+    def _confirm_server_check(self, name: str) -> bool:
+        box = QMessageBox(QMessageBox.Question, "VPN config", f"Check that the VPN server is “{name}”?", parent=self)
+        box.setInformativeText(
+            "This config doesn’t check the server’s identity, so another server could pose as your VPN and get your "
+            "login. nasse-browser can add a check for this name.\n\nIf the server’s certificate is for a different "
+            "name, the VPN won’t connect. You can then choose the file again without the check.")
+        add = box.addButton("Add Check", QMessageBox.AcceptRole)
+        box.addButton("Don’t Add", QMessageBox.RejectRole)
+        box.setDefaultButton(add)
+        box.exec()
+        return box.clickedButton() is add
 
     def _helper_clicked(self) -> None:
         vpn = self.conn.vpn

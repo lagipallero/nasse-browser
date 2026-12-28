@@ -520,14 +520,26 @@ struct VPNPreferences: View {
         panel.message = "Choose your OpenVPN config (.ovpn). Certificate and key files it refers to are read from the same folder."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let p = try vpn.importConfig(from: url)
+            let p = try vpn.importConfig(from: url, confirmServerCheck: confirmServerCheck)
             var text = "Imported. Server: \(p.remotes.joined(separator: ", "))."
             if p.needsCredentials { text += " This VPN needs a username and password (below)." }
             if !p.removed.isEmpty { text += " Removed (not used by nasse-browser): \(p.removed.joined(separator: "; "))." }
+            if p.serverCheck == .missing(suggestedName: nil) {
+                text += " This config doesn’t check the VPN server’s identity. Ask whoever runs the VPN for a config with verify-x509-name or remote-cert-tls."
+            }
             show(text, error: false)
         } catch {
             show(error.localizedDescription, error: true)
         }
+    }
+
+    private func confirmServerCheck(_ name: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Check that the VPN server is “\(name)”?"
+        alert.informativeText = "This config doesn’t check the server’s identity, so another server could pose as your VPN and get your login. nasse-browser can add a check for this name.\n\nIf the server’s certificate is for a different name, the VPN won’t connect. You can then choose the file again without the check."
+        alert.addButton(withTitle: "Add Check")
+        alert.addButton(withTitle: "Don’t Add")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// Connects the VPN if it isn't up, then checks that the server answers through it. Afterwards the

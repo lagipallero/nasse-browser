@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import os
 import pwd
+import re
 import shlex
 import signal
 import stat
@@ -62,6 +63,8 @@ class Prepared:
     needs_key_password: bool
     removed: list = field(default_factory=list)
     remotes: list = field(default_factory=list)
+    missing_server_check: bool = False      # any certificate from the config's CA is accepted
+    suggested_server_name: str | None = None  # the name to check for; None if there's no single host name
 
 
 def _parse(raw: str):
@@ -235,7 +238,55 @@ def prepare(text: str, base_dir: str) -> Prepared:
     prepared_text, changes = modernize("\n".join(out) + "\n")
     removed += changes
     needs_credentials, remotes = validate(prepared_text)
-    return Prepared(prepared_text, needs_credentials, needs_key_password, removed, remotes)
+    missing, name = server_check(prepared_text)
+    return Prepared(prepared_text, needs_credentials, needs_key_password, removed, remotes, missing, name)
+
+
+# The same options that openvpn accepts as a check ("No server certificate verification method…").
+SERVER_CHECKS = {"verify-x509-name", "remote-cert-tls", "remote-cert-eku", "ns-cert-type", "peer-fingerprint"}
+
+
+def server_check(text: str):
+    """For a prepared config: (whether it lacks a server check, the server name to suggest or None)."""
+    tls_client = False
+    hosts = set()
+    data_block = None
+    for raw in text.splitlines():
+        tag = _block_tag(raw)
+        if tag:
+            name, closing = tag
+            if data_block:
+                if closing and name == data_block:
+                    data_block = None
+            elif not closing and name != "connection":
+                if name in SERVER_CHECKS:
+                    return False, None
+                data_block = name
+            continue
+        parsed = None if data_block else _parse(raw)
+        if not parsed:
+            continue
+        d, args = parsed
+        if d in SERVER_CHECKS:
+            return False, None
+        if d in ("client", "tls-client"):
+            tls_client = True
+        elif d == "remote" and args:
+            hosts.add(args[0].lower())
+    if not tls_client:
+        return False, None
+    host = hosts.pop() if len(hosts) == 1 else ""
+    return True, host if _is_host_name(host) else None
+
+
+def _is_host_name(s: str) -> bool:
+    """A DNS name such as vpn.example.com, not an IP address."""
+    return bool(re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", s)) and not re.fullmatch(r"[0-9.]+", s)
+
+
+def add_server_check(text: str, name: str) -> str:
+    """Makes openvpn refuse a server whose certificate isn't for `name`."""
+    return text + ("" if text.endswith("\n") else "\n") + f"verify-x509-name {name} name\n"
 
 
 # ============================================================ the root helper

@@ -58,6 +58,8 @@ traffic and uptime, with Connect/Disconnect. A shield shows while the VPN is up.
   files. DNS "up/down" scripts are removed when you import the config. It starts openvpn with
   `--script-security 1`, a clean environment (OpenSSL reads no config file and loads no extra modules), and a
   management socket only your user may use. Your VPN login travels over that socket, never to a file.
+- **Server check:** if a config doesn't check the VPN server's identity, the import offers to add
+  `verify-x509-name` with the server's host name.
 - **Removing it:** Settings → VPN → Remove Helper….
 
 **Known limitation:** without scripts, DNS servers pushed by the VPN aren't applied, so reach the NAS by IP
