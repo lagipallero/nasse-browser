@@ -75,6 +75,13 @@ def run_async(fn, on_done=None, on_error=None) -> None:
     _pool.submit(task)
 
 
+def with_port(url: str, port: int) -> str:
+    """The same http://host:port/… URL with another port."""
+    scheme, rest = url.split("://", 1)
+    address, _, path = rest.partition("/")
+    return f"{scheme}://{address.rsplit(':', 1)[0]}:{port}/{path}"
+
+
 # ---------------------------------------------------------------- formatting
 
 def fmt_bytes(n: int) -> str:

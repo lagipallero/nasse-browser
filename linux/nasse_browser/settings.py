@@ -67,6 +67,12 @@ class ServerSettings:
     def display_name(self) -> str:
         return self.nickname.strip() or self.host or "No server"
 
+    @property
+    def account_name(self) -> str:
+        """"topi @ Nasse", or just the server's name when there's no username."""
+        user = self.username.strip()
+        return f"{user} @ {self.display_name}" if user and self.is_complete else self.display_name
+
 
 # Preference keys and defaults.
 DEFAULTS = {

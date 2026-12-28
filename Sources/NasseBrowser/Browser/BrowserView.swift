@@ -113,15 +113,13 @@ struct BrowserView: View {
             }
             Spacer()
             if readOnly {
-                Label("Read-only", systemImage: "lock.fill")
-                    .foregroundStyle(.orange)
-                    .help("Read-only mode: files on the server can’t be changed. Uploads ask first (Settings → Browser)")
+                ReadOnlyIndicator()
             }
-            if transfers.activeCount > 0 {
+            if !transfers.activeSummary.isEmpty {
                 Button {
                     openWindow(id: "transfers")
                 } label: {
-                    Text("\(transfers.activeCount) transfer\(transfers.activeCount == 1 ? "" : "s") · \(Fmt.speed(transfers.totalSpeed))")
+                    Text("\(transfers.activeSummary) · \(Fmt.speed(transfers.totalSpeed))")
                 }
                 .buttonStyle(.link)
             }
@@ -143,11 +141,8 @@ struct BrowserView: View {
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .navigation) {
+        ToolbarItem(placement: .navigation) {
             ConnectionStatusPill()
-            Button { browser.refreshAll() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                .help("Refresh (⌘R)")
-                .disabled(!app.isConnected)
         }
         // (.primaryAction would sit on the left, next to the status, on macOS.)
         ToolbarItem(placement: .automatic) { Spacer() }
@@ -159,14 +154,18 @@ struct BrowserView: View {
             }
         }
         if #available(macOS 26.0, *) {
-            ToolbarSpacer(.fixed)     // its own button, not inside the search field's background
+            ToolbarSpacer(.fixed)     // the buttons get their own background, apart from the search field's
         }
-        ToolbarItem(placement: .automatic) {
+        ToolbarItemGroup(placement: .automatic) {
+            Button { browser.refreshAll() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                .help("Refresh (⌘R)")
+                .disabled(!app.isConnected)
             Button { openWindow(id: "transfers") } label: {
                 Label("Transfers", systemImage: "arrow.up.arrow.down.circle")
                     .overlay(alignment: .topTrailing) {
-                        if transfers.activeCount > 0 {
-                            Text("\(transfers.activeCount)")
+                        let active = transfers.activeCount + transfers.streamCount
+                        if active > 0 {
+                            Text("\(active)")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 4)
@@ -176,7 +175,50 @@ struct BrowserView: View {
                     }
             }
             .help("Show Transfers (⌥⌘L)")
+            Button { openSettings() } label: { Label("Settings", systemImage: "gearshape") }
+                .help("Settings (⌘,)")
         }
+    }
+}
+
+/// "Read-only" in the status bar. Pointing at it explains what the mode does.
+struct ReadOnlyIndicator: View {
+    @State private var showInfo = false
+
+    var body: some View {
+        Label("Read-only", systemImage: "lock.fill")
+            .foregroundStyle(.orange)
+            .contentShape(Rectangle())
+            .onHover { showInfo = $0 }
+            .accessibilityHint(Self.info)
+            .overlay(alignment: .bottomTrailing) {
+                if showInfo {
+                    bubble
+                        .offset(y: -26)            // just above the status bar
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.12).delay(showInfo ? 0.25 : 0), value: showInfo)
+    }
+
+    private static let info = "Files on the server can’t be deleted, renamed, moved, copied or replaced, and folders "
+        + "can’t be created. You can still download, and upload new files after confirming."
+
+    private var bubble: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Read-only mode is on").fontWeight(.semibold)
+            Text(Self.info).foregroundStyle(.secondary)
+            Text("Turn it off in Settings → Browser.").foregroundStyle(.secondary)
+        }
+        .foregroundStyle(Color.primary)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(10)
+        .frame(width: 290, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: .separatorColor)))
+        .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
     }
 }
 
@@ -227,15 +269,15 @@ struct ConnectionStatusPill: View {
     }
 
     private var label: String {
-        let host = app.settings.displayName
-        if unreachable { return "\(host) · offline" }
+        let name = app.settings.accountName       // "topi @ Nasse"
+        if unreachable { return "\(name) · offline" }
         switch app.connection {
         case .connected:
-            return "\(host) · online"
-        case .connecting: return "Connecting to \(host)…"
-        case .failed: return "\(host) · not connected"
+            return "\(name) · online"
+        case .connecting: return "Connecting to \(app.settings.displayName)…"
+        case .failed: return "\(name) · not connected"
         case .notConfigured: return "No server"
-        case .disconnected: return "\(host) · disconnected"
+        case .disconnected: return "\(name) · disconnected"
         }
     }
 
@@ -352,6 +394,7 @@ struct ToolbarSearchField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
+        field.font = .preferredFont(forTextStyle: .callout)     // the same size as the connection status
         field.placeholderString = "Filter · Return: Deep Search"
         field.sendsSearchStringImmediately = true
         field.sendsWholeSearchString = false

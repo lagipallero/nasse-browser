@@ -1,7 +1,6 @@
 """The main browser window: folder tree, toolbar with live status, quick search, file actions."""
 from __future__ import annotations
 
-import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -321,8 +320,6 @@ class BrowserWindow(QMainWindow):
         self.pill_menu.aboutToShow.connect(self._fill_pill_menu)
         self.pill.setMenu(self.pill_menu)
         tb.addWidget(self.pill)
-        tb.addSeparator()
-        tb.addAction(self.a_refresh)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
@@ -331,7 +328,10 @@ class BrowserWindow(QMainWindow):
         gap = QWidget()
         gap.setFixedWidth(6)
         tb.addWidget(gap)
+        tb.addAction(self.a_refresh)
         tb.addAction(self.a_transfers)
+        tb.addAction(self.a_settings)
+        self.search_field.setFont(self.pill.font())     # the same text size as the connection status
         self.toolbar = tb
 
     def _build_status_bar(self) -> None:
@@ -346,7 +346,10 @@ class BrowserWindow(QMainWindow):
         self.busy.hide()
         self.read_only_label = QLabel("🔒 Read-only")
         self.read_only_label.setStyleSheet("color: #d97706;")
-        self.read_only_label.setToolTip("Read-only mode: files on the server can’t be changed. Uploads ask first")
+        self.read_only_label.setToolTip(
+            "<b>Read-only mode is on</b><br>Files on the server can’t be deleted, renamed, moved, copied or replaced, "
+            "and folders can’t be created. You can still download, and upload new files after confirming.<br>"
+            "Turn it off in Settings → Browser.")
         self.transfer_button = QPushButton()
         self.transfer_button.setFlat(True)
         self.transfer_button.clicked.connect(self.show_transfers)
@@ -393,7 +396,7 @@ class BrowserWindow(QMainWindow):
 
     def _update_pill(self) -> None:
         c = self.conn
-        host = c.server.display_name
+        host = c.server.account_name       # "topi @ Nasse"
         offline = c.is_connected and (not c.reachable or self.tm.waiting_for_connection)
         if c.vpn.is_up:
             host = "🔒 " + host            # connected through the VPN
@@ -406,7 +409,7 @@ class BrowserWindow(QMainWindow):
         elif c.state == CONNECTED:
             color, text = "#16a34a", f"{host} · online"
         elif c.state == CONNECTING:
-            color, text = "#eab308", f"Connecting to {host}…"
+            color, text = "#eab308", f"Connecting to {c.server.display_name}…"
         elif c.state == FAILED:
             color, text = "#dc2626", f"{host} · not connected"
         else:
@@ -472,12 +475,12 @@ class BrowserWindow(QMainWindow):
         m.addAction("Settings…", self.show_settings.emit)
 
     def _update_transfer_summary(self) -> None:
-        n = self.tm.active_count
+        n = self.tm.active_count + self.tm.stream_count
         self.transfer_button.setVisible(n > 0)
         if self.tm.waiting_for_connection:
             self.transfer_button.setText("Transfers waiting for the connection")
         elif n:
-            self.transfer_button.setText(f"{n} transfer{'s' if n != 1 else ''} · {fmt_speed_fixed(self.tm.total_speed)}")
+            self.transfer_button.setText(f"{self.tm.active_summary} · {fmt_speed_fixed(self.tm.total_speed)}")
         self.a_transfers.setText(f"Transfers ({n})" if n else "Transfers")
         self._update_pill()
 
@@ -888,18 +891,7 @@ class BrowserWindow(QMainWindow):
             self.open_with_default(files)
             return
 
-        def work():
-            return [self.conn.stream_url(f.path) for f in files]
-
-        def done(urls):
-            try:
-                subprocess.Popen(cmd + urls, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-                applog.log.info(f"Streaming {len(files)} file(s) in {' '.join(cmd)}")
-            except OSError as e:
-                self._error("Could not start the media player", e)
-
-        run_async(work, done, lambda e: self._error("Could not stream", e))
+        self.tm.stream([f.path for f in files], cmd, lambda e: self._error("Could not stream", e))
 
     def open_with_default(self, nodes: list[Node]) -> None:
         """Downloads to a temporary folder, then opens with the desktop's default app for the type."""

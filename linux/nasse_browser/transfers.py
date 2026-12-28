@@ -1,13 +1,14 @@
 """Transfers: rclone jobs and resumable downloads, their progress, resuming after a lost
-connection, and the Transfers window."""
+connection, streams to media players, and the Transfers window."""
 from __future__ import annotations
 
+import subprocess
 import time
 import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QPainter, QPalette
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPalette
 from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
                                QScrollArea, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
@@ -17,12 +18,17 @@ from .httpdownload import HTTPDownload, NetworkError, discard_partial
 from .icons import file_icon, theme_icon
 from .rclone import RcError, tidy
 from .settings import Settings
+from .streamrelay import StreamRelay
 from .util import (fmt_bytes, fmt_bytes_fixed, fmt_duration_fixed, fmt_speed_fixed, on_main, rdisplay,
-                   reveal_in_file_manager, rname, run_async)
+                   reveal_in_file_manager, rname, run_async, with_port)
 
 UPLOAD, DOWNLOAD, MOVE, COPY = "upload", "download", "move", "copy"
+STREAM = "stream"       # a file playing in a media player: it runs while the player reads
 RUNNING, WAITING, COMPLETED, CANCELLED, FAILED = "running", "waiting", "completed", "cancelled", "failed"
-_VERBS = {UPLOAD: "Upload", DOWNLOAD: "Download", MOVE: "Move", COPY: "Copy"}
+_VERBS = {UPLOAD: "Upload", DOWNLOAD: "Download", MOVE: "Move", COPY: "Copy", STREAM: "Stream"}
+# How long a player may have no connection open before its stream counts as finished:
+CONNECT_LIMIT = 120     # starting, or reconnecting after a reset (players first use up what they have buffered)
+CLOSED_LIMIT = 10       # after it closed the file (some players pause between requests)
 
 
 class Transfer:
@@ -31,7 +37,8 @@ class Transfer:
         self.id = uuid.uuid4().hex
         self.kind, self.name, self.is_folder = kind, name, is_folder
         self.source, self.destination, self.local_path = source, destination, local_path
-        self.engine = engine            # ("job", method, params) or ("http", remote_path)
+        # ("job", method, params), ("http", remote_path) or ("stream", remote_path, player_command)
+        self.engine = engine
         self.started = time.time()
         self.finished: float | None = None
         self.status = RUNNING
@@ -51,10 +58,21 @@ class Transfer:
         self.last_progress = time.monotonic()
         self._sample: tuple[float, int] | None = None
         self.callbacks: list = []       # fn(ok: bool) after each outcome
+        # Streams. The relay stays open after the stream goes idle, so pressing play again in the
+        # player just works.
+        self.relay: StreamRelay | None = None
+        self.connections = 0            # the player's open connections
+        self.interrupted = False        # the server can't be reached at the moment
+        self.idle_since = time.monotonic()
+        self.idle_limit = CONNECT_LIMIT
 
     @property
     def is_http(self) -> bool:
         return self.engine[0] == "http"
+
+    @property
+    def is_stream(self) -> bool:
+        return self.kind == STREAM
 
     @property
     def running(self) -> bool:
@@ -66,7 +84,8 @@ class Transfer:
 
     @property
     def can_resume(self) -> bool:
-        return self.status in (FAILED, CANCELLED)
+        # A finished stream (the player closed it) can be opened again.
+        return self.status in (FAILED, CANCELLED) or (self.is_stream and self.status == COMPLETED)
 
     def describe(self) -> str:
         return f"{_VERBS[self.kind]} “{self.name}” → {self.destination}"
@@ -113,6 +132,14 @@ class Transfer:
         self.eta = int((total - received) / self.speed) if self.speed > 0 and total > 0 else None
         self.files_total = 1
 
+    def apply_stream(self, received: int, interval: float) -> None:
+        """Adds what the player has read since the last call, `interval` seconds ago."""
+        if received:
+            self.last_progress = time.monotonic()
+        self.bytes += received
+        average = self.speed * 0.7 + received / interval * 0.3
+        self.speed = 0.0 if average < 1000 else average    # fades out while the player has enough buffered
+
     @property
     def fraction(self) -> float | None:
         return min(1.0, self.bytes / self.total) if self.total > 0 else None
@@ -138,6 +165,7 @@ class TransferManager(QObject):
         self._monitor.setInterval(5000)
         self._monitor.timeout.connect(self._check_connection)
         self._monitor_busy = False
+        self._streams_updated = time.monotonic()
         conn.server_unreachable.connect(self._pause_stalled)
         conn.data_flowing = self.moving_data
         conn.active_transfers = lambda: self.active_count
@@ -147,7 +175,18 @@ class TransferManager(QObject):
 
     @property
     def active_count(self) -> int:
-        return sum(1 for t in self.transfers if t.active)
+        """Running or waiting transfers. Streams are counted separately: nothing is lost by quitting."""
+        return sum(1 for t in self.transfers if t.active and not t.is_stream)
+
+    @property
+    def stream_count(self) -> int:
+        return sum(1 for t in self.transfers if t.active and t.is_stream)
+
+    @property
+    def active_summary(self) -> str:
+        """"2 transfers, 1 stream" for the status bar."""
+        counts = ((self.active_count, "transfer"), (self.stream_count, "stream"))
+        return ", ".join(f"{n} {word}{'s' if n != 1 else ''}" for n, word in counts if n)
 
     @property
     def total_speed(self) -> float:
@@ -156,7 +195,7 @@ class TransferManager(QObject):
     # Live speeds of running downloads / uploads (moves on the server don't pass through here).
     @property
     def download_speed(self) -> float:
-        return sum(t.speed for t in self.transfers if t.running and t.kind == DOWNLOAD)
+        return sum(t.speed for t in self.transfers if t.running and t.kind in (DOWNLOAD, STREAM))
 
     @property
     def upload_speed(self) -> float:
@@ -195,7 +234,122 @@ class TransferManager(QObject):
         self._run(t)
         return t
 
+    # ---------------------------------------------------------------- streams
+
+    def stream(self, remote_paths: list[str], command: list[str], on_error=None) -> None:
+        """Opens files in a media player and lists them as streams. Files that are already listed
+        are used again and move to the top."""
+        streams: list[Transfer] = []
+        for path in reversed(remote_paths):    # so the first file, which plays first, ends up on top
+            engine = ("stream", path, command)
+            t = next((t for t in self.transfers if t.engine == engine), None)
+            if t is None:
+                t = Transfer(STREAM, rname(path), False, rdisplay(path), player_name(command), None, engine)
+            else:
+                self.transfers.remove(t)
+                self.removed.emit(t)
+            self.transfers.insert(0, t)
+            self.added.emit(t)
+            streams.insert(0, t)
+        if self.settings.get("auto_show_transfers"):
+            self.show_window.emit()
+        self._open_streams(streams, command, on_error)
+
+    def _open_streams(self, streams: list[Transfer], command: list[str], on_error=None) -> None:
+        had_relay = {t.id for t in streams if t.relay}
+        for t in streams:
+            t.prepare_run()
+            t.error = ""
+            t.idle_since, t.idle_limit = time.monotonic(), CONNECT_LIMIT
+            applog.log.info(f"{t.describe()}: started")
+            self._changed(t)
+        self._start_polling()
+        self._totals()
+
+        def failed(e) -> None:
+            # A file that was opened before may still be playing: leave its connection alone.
+            for t in streams:
+                if t.running and t.connections == 0:
+                    if t.id not in had_relay:
+                        self._close_relay(t)
+                    self._finish(t, FAILED, str(e))
+            if on_error:
+                on_error(e)
+
+        def got_urls(urls) -> None:
+            # Streams may have been ended meanwhile.
+            args = [self._player_url(t, url) for t, url in zip(streams, urls) if t.running]
+            if not args:
+                return
+            try:
+                subprocess.Popen(command + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                failed(e)
+
+        run_async(lambda: [self.conn.stream_url(t.engine[1]) for t in streams], got_urls, failed)
+
+    def _player_url(self, t: Transfer, url: str) -> str:
+        """The URL the player gets: rclone's stream URL, but through the app's own relay."""
+        if t.relay is None:
+            path = t.engine[1]
+            # The relay and the transfer keep each other alive until _close_relay(), also when the
+            # row is removed from the list: the player may still come back to the file.
+            t.relay = StreamRelay(lambda: self.conn.stream_url(path),
+                                  lambda n: on_main(lambda: self._player_connections(t, n)))
+        return with_port(url, t.relay.port)
+
+    @staticmethod
+    def _close_relay(t: Transfer) -> None:
+        if t.relay:
+            t.relay.stop()
+        t.relay, t.connections = None, 0
+
+    def _player_connections(self, t: Transfer, count: int) -> None:
+        if t.relay is None:
+            return
+        before, t.connections = t.connections, count
+        if count == 0 and before > 0:
+            t.idle_since = time.monotonic()
+        elif count > before:
+            t.idle_limit = CLOSED_LIMIT
+            if not t.running:                  # played again after it went idle
+                t.status, t.finished, t.error = RUNNING, None, ""
+                if t not in self.transfers:
+                    self.transfers.insert(0, t)
+                    self.added.emit(t)
+                self._start_polling()
+        self._changed(t)
+        self._totals()
+
+    def _update_streams(self) -> None:
+        """Updates the running streams, and marks those the player has closed as finished."""
+        now = time.monotonic()
+        interval, self._streams_updated = max(0.1, now - self._streams_updated), now
+        c = self.conn
+        online = c.is_connected and c.reachable
+        for t in [t for t in self.transfers if t.is_stream and t.running]:
+            if t.relay:
+                t.apply_stream(t.relay.take_received(), interval)
+            t.interrupted = not online
+            if t.connections:
+                continue
+            if not online:
+                # Interrupted, not finished: the player gets time to come back once the server does.
+                t.idle_since, t.idle_limit = now, CONNECT_LIMIT
+            elif now - t.idle_since > t.idle_limit and c.last_check and time.time() - c.last_check < now - t.idle_since:
+                # (The server has answered since the player left, so it wasn't a lost connection.)
+                self._finish(t, COMPLETED)
+
+    def _start_polling(self) -> None:
+        if not self._poll.isActive():
+            self._streams_updated = time.monotonic()
+            self._poll.start()
+
     def _run(self, t: Transfer) -> None:
+        if t.is_stream:
+            self._open_streams([t], t.engine[2])       # a failure shows in the list
+            return
         t.prepare_run()
         self._changed(t)
         if t.engine[0] == "job":
@@ -263,6 +417,9 @@ class TransferManager(QObject):
     def cancel(self, t: Transfer) -> None:
         if t.status == WAITING:
             self._finish(t, CANCELLED)
+        elif t.running and t.is_stream:
+            self._close_relay(t)
+            self._finish(t, CANCELLED)
         elif t.running:
             t.cancel_requested = True
             if t.http:
@@ -281,7 +438,16 @@ class TransferManager(QObject):
     def restart(self, t: Transfer) -> None:
         """Manual resume: a running transfer drops its connection and continues from where it
         is; a waiting, stopped or failed one is retried now."""
-        if t.running:
+        if t.is_stream:
+            if t.running:
+                applog.log.info(f"{t.describe()}: connection reset")
+                t.speed, t.idle_since, t.idle_limit = 0.0, time.monotonic(), CONNECT_LIMIT
+                if t.relay:
+                    t.relay.reset()
+                self._changed(t)
+            else:
+                self._run(t)
+        elif t.running:
             if t.cancel_requested or t.restart_requested:
                 return
             t.restart_requested = True
@@ -375,7 +541,7 @@ class TransferManager(QObject):
         connection now (and resume by themselves) instead of hanging until long timeouts."""
         now = time.monotonic()
         for t in self.transfers:
-            if t.running and not (t.cancel_requested or t.restart_requested or t.paused_for_connection) \
+            if t.running and not t.is_stream and not (t.cancel_requested or t.restart_requested or t.paused_for_connection) \
                     and now - t.last_progress > 8:
                 t.paused_for_connection = True
                 applog.log.warn(f"{t.describe()}: no data and the server isn't answering. Waiting for the connection…")
@@ -421,11 +587,12 @@ class TransferManager(QObject):
 
     def _poll_all(self) -> None:
         busy = False
+        self._update_streams()
         for t in self.transfers:
             if not t.running:
                 continue
             busy = True
-            if t.is_http or t.job_id is None or t.polling:
+            if t.is_http or t.is_stream or t.job_id is None or t.polling:
                 self._changed(t)
                 continue
             self._poll_job(t)
@@ -518,6 +685,18 @@ class TransferManager(QObject):
         self.totals_changed.emit()
 
 
+def player_name(command: list[str]) -> str:
+    """"VLC", "mpv"… for a player command like ["flatpak", "run", "org.videolan.VLC"]."""
+    names = {"vlc": "VLC", "mpv": "mpv", "celluloid": "Celluloid", "totem": "Totem", "smplayer": "SMPlayer",
+             "haruna": "Haruna"}
+    words = [w.rsplit("/", 1)[-1] for w in command if not w.startswith("-")]
+    for w in words:
+        for part in w.lower().split("."):
+            if part in names:
+                return names[part]
+    return words[0] if words else "the player"
+
+
 def _home_tilde(p: Path) -> str:
     home = str(Path.home())
     s = str(p)
@@ -545,6 +724,45 @@ class ElidedLabel(QLabel):
                    self.fontMetrics().elidedText(self.text(), Qt.ElideMiddle, self.width()))
 
 
+class StreamBar(QWidget):
+    """The bar of a stream: a yellow light that keeps moving. It shows activity, not progress, so a
+    stream doesn't look like a regular file transfer."""
+    COLOR = "#eab308"
+    PERIOD = 1.8            # seconds from one end to the other
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedHeight(6)
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self.update)
+
+    def showEvent(self, e) -> None:
+        self._timer.start()
+        super().showEvent(e)
+
+    def hideEvent(self, e) -> None:
+        self._timer.stop()
+        super().hideEvent(e)
+
+    def paintEvent(self, e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        shape = QPainterPath()
+        shape.addRoundedRect(self.rect(), self.height() / 2, self.height() / 2)
+        track, clear = QColor(self.COLOR), QColor(self.COLOR)
+        track.setAlphaF(0.25)
+        clear.setAlphaF(0)
+        p.fillPath(shape, track)
+        light = self.width() * 0.4
+        x = (self.width() + light) * (time.monotonic() % self.PERIOD) / self.PERIOD - light
+        g = QLinearGradient(x, 0, x + light, 0)
+        g.setColorAt(0, clear)
+        g.setColorAt(0.5, QColor(self.COLOR))
+        g.setColorAt(1, clear)
+        p.fillPath(shape, g)
+
+
 class TransferRow(QFrame):
     def __init__(self, t: Transfer, manager: TransferManager) -> None:
         super().__init__()
@@ -562,6 +780,8 @@ class TransferRow(QFrame):
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
         self.bar.setMaximumHeight(8)
+        self.stream_bar = StreamBar()
+        self.stream_bar.hide()
         self.detail = QLabel()
         self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.detail.setWordWrap(True)
@@ -570,7 +790,8 @@ class TransferRow(QFrame):
             sf.setPointSizeF(max(7.5, sf.pointSizeF() - 1))
             lbl.setFont(sf)
 
-        self.stop_btn = self._button("process-stop", QStyle.SP_BrowserStop, "Stop", lambda: self.m.cancel(self.t))
+        self.stop_btn = self._button("process-stop", QStyle.SP_BrowserStop,
+                                     "End the stream" if t.is_stream else "Stop", lambda: self.m.cancel(self.t))
         self.restart_btn = self._button("view-refresh", QStyle.SP_BrowserReload, "", lambda: self.m.restart(self.t))
         self.reveal_btn = self._button("folder-open", QStyle.SP_DirOpenIcon, "Show in file manager",
                                        lambda: self.t.local_path and reveal_in_file_manager(self.t.local_path))
@@ -582,6 +803,7 @@ class TransferRow(QFrame):
         text.addWidget(self.title)
         text.addWidget(self.route)
         text.addWidget(self.bar)
+        text.addWidget(self.stream_bar)
         text.addWidget(self.detail)
         buttons = QVBoxLayout()
         buttons.setSpacing(2)
@@ -606,8 +828,9 @@ class TransferRow(QFrame):
     def update_view(self) -> None:
         t = self.t
         active = t.active
-        self.bar.setVisible(active)
-        if active:
+        self.bar.setVisible(active and not t.is_stream)
+        self.stream_bar.setVisible(active and t.is_stream)
+        if active and not t.is_stream:
             if t.fraction is None:
                 self.bar.setRange(0, 0)
             else:
@@ -615,6 +838,8 @@ class TransferRow(QFrame):
                 self.bar.setValue(int(t.fraction * 1000))
         self.detail.setText(self._detail())
         color = {FAILED: "#dc2626", WAITING: "#d97706"}.get(t.status)
+        if t.running and t.interrupted:
+            color = "#d97706"
         self.detail.setStyleSheet(f"color: {color};" if color else "color: palette(placeholder-text);")
         self.stop_btn.setVisible(active)
         self.restart_btn.setVisible(active or t.can_resume)
@@ -624,6 +849,9 @@ class TransferRow(QFrame):
 
     def _restart_tip(self) -> str:
         t = self.t
+        if t.is_stream:
+            return f"Open in {t.destination} again" if t.can_resume else \
+                f"Reset the stream ({t.destination} reconnects and continues where it was)"
         if t.status == WAITING:
             return "Try to resume now"
         if t.can_resume:
@@ -634,8 +862,26 @@ class TransferRow(QFrame):
             return "Reset the connection and resume (the file is uploaded again from the beginning)"
         return "Reset the connection and resume (files already transferred are skipped)"
 
+    def _stream_detail(self) -> str:
+        """Streams have no total to count towards: show whether the player is reading, and how much it got."""
+        t = self.t
+        amount = f" · {fmt_bytes_fixed(t.bytes)}" if t.bytes > 0 else ""
+        if t.active:
+            if t.interrupted:
+                return f"Connection to the server lost{amount}"
+            if t.connections == 0:
+                return f"Waiting for {t.destination}…{amount}"
+            return f"Streaming{amount} · {fmt_speed_fixed(t.speed)}"
+        if t.status == COMPLETED:
+            return f"Finished{amount} · continues if {t.destination} plays it again"
+        if t.status == CANCELLED:
+            return f"Ended{amount}"
+        return f"Failed: {t.error}"
+
     def _detail(self) -> str:
         t = self.t
+        if t.is_stream:
+            return self._stream_detail()
         if t.status == RUNNING:
             parts = [f"{fmt_bytes_fixed(t.bytes)} of {fmt_bytes_fixed(t.total)}" if t.total > 0
                      else ("Moving…" if t.kind == MOVE else "Preparing…")]
@@ -686,7 +932,7 @@ class TransfersWindow(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(self.list_widget)
-        self.empty = QLabel("No transfers\n\nUploads, downloads and moves show up here.")
+        self.empty = QLabel("No transfers\n\nUploads, downloads, moves and streams show up here.")
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setStyleSheet("color: palette(placeholder-text);")
 
@@ -734,6 +980,8 @@ class TransfersWindow(QWidget):
         self.list_layout.insertWidget(0, row)
         row.setVisible(self._visible(t))
         self._footer()
+        if self._visible(t):       # show the new row, once the list has made room for it
+            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
 
     def _update(self, t: Transfer) -> None:
         row = self.rows.get(t.id)
@@ -761,11 +1009,12 @@ class TransfersWindow(QWidget):
         shown = [t for t in self.m.transfers if self._visible(t)]
         self.empty.setVisible(not shown)
         self.scroll.setVisible(bool(shown))
+        active = self.m.active_count + self.m.stream_count
         if self.m.waiting_for_connection:
             self.summary.setText("Waiting for connection…")
-        elif self.m.active_count:
-            self.summary.setText(f"{self.m.active_count} active · {fmt_speed_fixed(self.m.total_speed)}")
+        elif active:
+            self.summary.setText(f"{active} active · {fmt_speed_fixed(self.m.total_speed)}")
         else:
             self.summary.setText("")
-        self.stop_all.setVisible(self.m.active_count > 1)
+        self.stop_all.setVisible(active > 1)
         self.clear.setEnabled(any(not t.active for t in shown))

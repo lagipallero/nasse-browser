@@ -44,11 +44,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppLog.shared.add(.info, .app, "nasse-browser started")
         OpenWith.cleanUpTempFolder()
+        PreviewController.deleteTempFiles()      // left over if the app crashed
         AppModel.shared.startup()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let active = TransferManager.shared.activeCount
+        // (Nothing is lost if a preview is still downloading.)
+        let active = TransferManager.shared.transfers.filter { $0.isActive && !$0.isStream && !$0.isPreview }.count
         guard active > 0 else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "\(active) transfer\(active == 1 ? " is" : "s are") still running."
@@ -61,5 +63,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         VPNManager.shared.disconnectOnQuit()
         AppModel.shared.daemon.stop()
+        PreviewController.deleteTempFiles()
     }
 }

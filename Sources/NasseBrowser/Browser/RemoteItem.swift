@@ -67,6 +67,8 @@ final class RemoteFilePromiseProvider: NSFilePromiseProvider {
 /// Outline view with Finder-like keyboard handling.
 final class RemoteOutlineView: NSOutlineView {
     weak var controller: BrowserController?
+    /// When a character was last typed to jump to a name (only while quick search is off).
+    private var lastTyped: TimeInterval = 0
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -82,15 +84,25 @@ final class RemoteOutlineView: NSOutlineView {
         case 125 where flags.contains(.command): // ⌘↓ → open (download)
             controller?.openSelection()
             return
+        case 49 where flags.isDisjoint(with: [.command, .control, .option, .shift]): // Space → preview
+            if event.timestamp - lastTyped < 1 {       // part of a name being typed
+                lastTyped = event.timestamp
+                break
+            }
+            if !event.isARepeat { controller?.previewSelection() }
+            return
         case 53 where controller?.isSearching == true: // Esc closes the search
             controller?.endSearch()
             return
         default:
             // Typing a character opens the search box (instead of the default type-select).
-            if controller?.searchEnabled == true, !flags.contains(.command), !flags.contains(.control),
+            if !flags.contains(.command), !flags.contains(.control),
                let chars = event.characters, Self.startsSearch(chars) {
-                controller?.beginSearch(with: chars)
-                return
+                if controller?.searchEnabled == true {
+                    controller?.beginSearch(with: chars)
+                    return
+                }
+                lastTyped = event.timestamp
             }
         }
         super.keyDown(with: event)

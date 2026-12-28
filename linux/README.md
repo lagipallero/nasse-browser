@@ -47,7 +47,7 @@ To uninstall: `./uninstall.sh`. Add `--purge` to also remove settings, the log a
 The features match the Mac version:
 
 - **Browser:** a sortable tree (Name, Date Modified, Size, Kind) that loads folders as you open them.
-  The status bar shows details of the selection. The toolbar's live status shows the server's nickname
+  The status bar shows details of the selection. The toolbar's live status shows your username, the server's nickname
   and its response time, checked every 5 seconds. It turns red ("offline") when the NAS stops answering.
   Click it for details and Reconnect.
 - **Drag & drop:**
@@ -70,6 +70,8 @@ The features match the Mac version:
   - **File downloads** continue from the exact byte where they stopped. The app checks the file hasn't
     changed on the NAS in the meantime.
   - **Folder transfers** skip files already done.
+  - **Streams** to a media player are listed too, with a moving yellow bar. **End** cuts the stream off;
+    **Reset** drops its connection, and the player reconnects and continues where it was.
   - **Lost connection:** when the NAS stops answering, stalled transfers wait and resume automatically
     when it's back.
   - Downloading the same file again after a restart continues its partial file.
@@ -129,6 +131,7 @@ automatically even if the app crashes.
   Download To… (Ctrl+Shift+D). Pressing Esc while dragging outside the window also counts as a drop.
 - **Uploading through dialogs:** the upload dialog picks either files (Ctrl+U) or one folder (Ctrl+Shift+U).
   Dragging from the file manager can mix both.
+- **No space-bar preview:** on the Mac, Space previews the selected file.
 - **Closing quits:** closing the browser window quits the app, as is usual on Linux. It asks first if transfers are running.
 
 ## Troubleshooting

@@ -5,6 +5,8 @@ import Foundation
 final class Transfer: ObservableObject, Identifiable {
     enum Kind {
         case upload, download, move, copy
+        /// A file playing in a media player. It has no end of its own: it runs while the player reads.
+        case stream
 
         var symbol: String {
             switch self {
@@ -12,6 +14,7 @@ final class Transfer: ObservableObject, Identifiable {
             case .download: "arrow.down.circle.fill"
             case .move: "arrow.right.circle.fill"
             case .copy: "plus.circle.fill"
+            case .stream: "play.circle.fill"
             }
         }
     }
@@ -22,6 +25,8 @@ final class Transfer: ObservableObject, Identifiable {
         case job(method: String, params: [String: Any])
         /// A single-file download over rclone's local HTTP server, resumable byte by byte.
         case http(remotePath: String)
+        /// A file read by a media player through a `StreamRelay`.
+        case stream(remotePath: String, app: URL)
     }
 
     enum Status: Equatable {
@@ -41,6 +46,10 @@ final class Transfer: ObservableObject, Identifiable {
     /// For downloads: where the result lands locally (for "Show in Finder").
     let localURL: URL?
     let engine: Engine
+    /// Downloaded to a temporary folder for a space-bar preview.
+    let isPreview: Bool
+    /// Removed from the list as soon as it has stopped.
+    fileprivate var removeWhenStopped = false
     private(set) var started = Date()
 
     fileprivate(set) var jobID: Int?
@@ -54,6 +63,18 @@ final class Transfer: ObservableObject, Identifiable {
     fileprivate var lastProgress = Date()
     fileprivate var pollFailures = 0
     fileprivate var autoRetries = 0
+    /// Streams: passes the data to the player. It stays open after the stream goes idle, so
+    /// pressing play again in the player just works.
+    fileprivate var relay: StreamRelay?
+    /// Shared by everyone who opens the stream while the relay is still starting.
+    fileprivate var relayPort: Task<Int, Error>?
+    /// Streams: when the player closed its last connection, and how long it may stay away.
+    fileprivate var idleSince = Date()
+    fileprivate var idleLimit: TimeInterval = Transfer.connectLimit
+    /// Starting a player, or reconnecting after a reset (players first use up what they have buffered).
+    fileprivate static let connectLimit: TimeInterval = 120
+    /// After the player closed the file. Some players pause between requests.
+    fileprivate static let closedLimit: TimeInterval = 10
     fileprivate var completions: [(Bool, String?) -> Void] = []
     private var sample: (time: Date, bytes: Int64)?
 
@@ -68,9 +89,13 @@ final class Transfer: ObservableObject, Identifiable {
     @Published fileprivate(set) var finished: Date?
     @Published fileprivate(set) var attempts = 1
     @Published fileprivate(set) var lastError: String?
+    /// Streams: the player's open connections.
+    @Published fileprivate(set) var connections = 0
+    /// Streams: the server can't be reached at the moment.
+    @Published fileprivate(set) var interrupted = false
 
     init(kind: Kind, name: String, isFolder: Bool, source: String, destination: String,
-         localURL: URL?, engine: Engine) {
+         localURL: URL?, engine: Engine, isPreview: Bool = false) {
         self.kind = kind
         self.name = name
         self.isFolder = isFolder
@@ -78,6 +103,7 @@ final class Transfer: ObservableObject, Identifiable {
         self.destination = destination
         self.localURL = localURL
         self.engine = engine
+        self.isPreview = isPreview
     }
 
     var isRunning: Bool { status == .running }
@@ -90,6 +116,7 @@ final class Transfer: ObservableObject, Identifiable {
         case .download: verb = "Download"
         case .move: verb = "Move"
         case .copy: verb = "Copy"
+        case .stream: verb = "Stream"
         }
         return "\(verb) “\(name)” → \(destination)"
     }
@@ -98,9 +125,12 @@ final class Transfer: ObservableObject, Identifiable {
     var canResume: Bool {
         switch status {
         case .failed, .cancelled: true
+        case .completed: isStream      // the player closed it: can be opened again
         default: false
         }
     }
+
+    var isStream: Bool { kind == .stream }
 
     var isHTTP: Bool {
         if case .http = engine { return true }
@@ -164,6 +194,14 @@ final class Transfer: ObservableObject, Identifiable {
         eta = (speed > 0 && total > 0) ? Int(Double(total - received) / speed) : nil
         filesTotal = 1
     }
+
+    /// Streams: adds what the player has read since the last call, `interval` seconds ago.
+    fileprivate func applyStream(received: Int64, interval: TimeInterval) {
+        if received > 0 { lastProgress = Date() }
+        bytes += received
+        let average = speed * 0.7 + Double(received) / interval * 0.3
+        speed = average < 1000 ? 0 : average       // fades out while the player has enough buffered
+    }
 }
 
 /// Starts transfers, follows their progress for the Transfers window, and resumes
@@ -173,7 +211,9 @@ final class TransferManager: ObservableObject {
     static let shared = TransferManager()
 
     @Published private(set) var transfers: [Transfer] = []
+    /// Running or waiting transfers. Streams are counted separately: nothing is lost by quitting.
     @Published private(set) var activeCount = 0
+    @Published private(set) var streamCount = 0
     @Published private(set) var totalSpeed: Double = 0
     /// Live speeds of running downloads / uploads (moves on the server don't pass through here).
     @Published private(set) var downloadSpeed: Double = 0
@@ -193,7 +233,7 @@ final class TransferManager: ObservableObject {
     /// The server stopped answering: transfers that have also stopped moving data wait for the
     /// connection now (and resume by themselves), instead of hanging until their long timeouts.
     private func pauseStalledTransfers() {
-        for t in transfers where t.isRunning && !t.cancelRequested && !t.restartRequested
+        for t in transfers where t.isRunning && !t.isStream && !t.cancelRequested && !t.restartRequested
             && !t.pausedForConnection && Date().timeIntervalSince(t.lastProgress) > 8 {
             t.pausedForConnection = true
             AppLog.shared.add(.warning, .app, "\(t.logDescription): no data and the server isn't answering. Waiting for the connection…")
@@ -236,18 +276,159 @@ final class TransferManager: ObservableObject {
                      localURL: dest, engine: .http(remotePath: remotePath)), onFinish: onFinish)
     }
 
+    /// Downloads a file for a preview. The Transfers window lists it but doesn't open by itself:
+    /// it would take the keyboard away from the list.
+    func startPreviewDownload(remotePath: String, to dest: URL, onFinish: @escaping (Bool, String?) -> Void) -> Transfer {
+        add(Transfer(kind: .download, name: RemotePath.name(remotePath), isFolder: false,
+                     source: RemotePath.display(remotePath), destination: "Preview",
+                     localURL: dest, engine: .http(remotePath: remotePath), isPreview: true), onFinish: onFinish)
+    }
+
+    /// For previews that aren't wanted any more.
+    func cancelAndRemove(_ t: Transfer) {
+        t.removeWhenStopped = true
+        cancel(t)
+    }
+
     private func add(_ t: Transfer, onFinish: ((Bool, String?) -> Void)?) -> Transfer {
         if let onFinish { t.completions.append(onFinish) }
         transfers.insert(t, at: 0)
         AppLog.shared.add(.info, .app, "\(t.logDescription): started")
-        if UserDefaults.standard.bool(forKey: PrefKey.autoShowTransfers) && t.kind != .move {
+        if UserDefaults.standard.bool(forKey: PrefKey.autoShowTransfers) && t.kind != .move && !t.isPreview {
             NotificationCenter.default.post(name: .nasseShowTransfers, object: nil)
         }
         run(t)
         return t
     }
 
+    /// Opens files in a media player and lists them as streams. Files that are already listed
+    /// are used again and move to the top.
+    func stream(_ remotePaths: [String], in app: URL) async throws {
+        var streams: [Transfer] = []
+        for path in remotePaths.reversed() {       // so the first file, which plays first, ends up on top
+            let t: Transfer
+            if let i = transfers.firstIndex(where: {
+                if case .stream(path, app) = $0.engine { true } else { false }
+            }) {
+                t = transfers.remove(at: i)
+            } else {
+                t = Transfer(kind: .stream, name: RemotePath.name(path), isFolder: false,
+                             source: RemotePath.display(path), destination: OpenWith.displayName(of: app),
+                             localURL: nil, engine: .stream(remotePath: path, app: app))
+            }
+            transfers.insert(t, at: 0)
+            streams.insert(t, at: 0)
+        }
+        if UserDefaults.standard.bool(forKey: PrefKey.autoShowTransfers) {
+            NotificationCenter.default.post(name: .nasseShowTransfers, object: nil)
+        }
+        try await openStreams(streams, in: app)
+    }
+
+    private func openStreams(_ streams: [Transfer], in app: URL) async throws {
+        let hadRelay = Set(streams.filter { $0.relay != nil }.map(\.id))
+        for t in streams {
+            t.prepareRun()
+            t.lastError = nil
+            t.idleSince = Date()
+            t.idleLimit = Transfer.connectLimit
+            AppLog.shared.add(.info, .app, "\(t.logDescription): started")
+        }
+        scheduleTotals()
+        do {
+            var urls: [URL] = []
+            for t in streams {
+                do {
+                    let url = try await playerURL(t)
+                    if t.isRunning { urls.append(url) }
+                } catch is CancellationError {
+                    continue                              // ended before it had started
+                }
+            }
+            guard !urls.isEmpty else { return }
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            _ = try await NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: cfg)
+        } catch {
+            // A file that was opened before may still be playing: leave its connection alone.
+            for t in streams where t.isRunning && t.connections == 0 {
+                if !hadRelay.contains(t.id) { closeRelay(t) }
+                finish(t, .failed(error.localizedDescription))
+            }
+            throw error
+        }
+    }
+
+    /// The URL the player gets: rclone's stream URL, but through the app's own relay.
+    private func playerURL(_ t: Transfer) async throws -> URL {
+        guard case .stream(let path, _) = t.engine else { throw RcError(message: "Not a stream.") }
+        let direct = try await AppModel.shared.streamURL(for: path)
+        if t.relay == nil {
+            // The relay and the transfer keep each other alive until closeRelay(), also when the
+            // row is removed from the list: the player may still come back to the file.
+            let relay = StreamRelay(
+                upstream: { try await AppModel.shared.streamURL(for: path) },
+                onConnections: { count in
+                    MainActor.assumeIsolated { TransferManager.shared.playerConnections(t, count) }
+                })
+            t.relay = relay
+            t.relayPort = Task { try await relay.start() }
+        }
+        guard let port = try await t.relayPort?.value else { throw CancellationError() }
+        var parts = URLComponents(url: direct, resolvingAgainstBaseURL: true)
+        parts?.port = port
+        guard let url = parts?.url else { throw RcError(message: "Could not make a stream address for “\(t.name)”.") }
+        return url
+    }
+
+    private func closeRelay(_ t: Transfer) {
+        t.relay?.stop()
+        t.relay = nil
+        t.relayPort = nil
+        t.connections = 0
+    }
+
+    private func playerConnections(_ t: Transfer, _ count: Int) {
+        guard t.relay != nil else { return }
+        if count < t.connections && count == 0 { t.idleSince = Date() }
+        if count > t.connections {
+            t.idleLimit = Transfer.closedLimit
+            if !t.isRunning {                       // played again after it went idle
+                t.status = .running
+                t.lastError = nil
+                t.finished = nil
+                if !transfers.contains(where: { $0.id == t.id }) { transfers.insert(t, at: 0) }
+                scheduleTotals()
+            }
+        }
+        t.connections = count
+    }
+
+    /// Updates the running streams, and marks those the player has closed as done.
+    private func updateStreams(interval: TimeInterval) {
+        let app = AppModel.shared
+        let online = app.isConnected && app.serverReachable
+        for t in transfers where t.isStream && t.isRunning {
+            if let relay = t.relay { t.applyStream(received: relay.takeReceived(), interval: interval) }
+            if t.interrupted == online { t.interrupted = !online }
+            guard t.connections == 0 else { continue }
+            if !online {
+                // Interrupted, not finished: the player gets time to come back once the server does.
+                t.idleSince = Date()
+                t.idleLimit = Transfer.connectLimit
+            } else if Date().timeIntervalSince(t.idleSince) > t.idleLimit,
+                      let checked = app.lastHealthCheck, checked > t.idleSince {
+                // (The server has answered since the player left, so it wasn't a lost connection.)
+                finish(t, .completed)
+            }
+        }
+    }
+
     private func run(_ t: Transfer) {
+        if case .stream(_, let app) = t.engine {
+            Task { try? await openStreams([t], in: app) }      // a failure shows in the list
+            return
+        }
         t.prepareRun()
         recomputeTotals()
         switch t.engine {
@@ -274,6 +455,9 @@ final class TransferManager: ObservableObject {
                     handleFailure(t, error.localizedDescription)
                 }
             }
+
+        case .stream:
+            break       // handled above
 
         case .http(let remotePath):
             guard let dest = t.localURL else { return }
@@ -312,6 +496,10 @@ final class TransferManager: ObservableObject {
             rerun(t)
             return
         }
+        if t.removeWhenStopped {        // not wanted any more, even if it just finished
+            finish(t, .cancelled)
+            return
+        }
         guard let error else {
             finish(t, .completed)
             return
@@ -337,6 +525,9 @@ final class TransferManager: ObservableObject {
         switch t.status {
         case .waiting:
             finish(t, .cancelled)
+        case .running where t.isStream:
+            closeRelay(t)
+            finish(t, .cancelled)
         case .running:
             t.cancelRequested = true
             t.http?.cancel()
@@ -355,13 +546,19 @@ final class TransferManager: ObservableObject {
     /// Runs a stopped or failed transfer again, continuing where it left off.
     func resume(_ t: Transfer) {
         guard t.canResume || t.status == .waiting else { return }
-        rerun(t)
+        if t.isStream { run(t) } else { rerun(t) }
     }
 
     /// Manual resume. A running transfer drops its connection and starts again from where it is
     /// (useful when it stalls); a waiting, stopped or failed one is retried right now.
     func restart(_ t: Transfer) {
         switch t.status {
+        case .running where t.isStream:
+            AppLog.shared.add(.info, .app, "\(t.logDescription): connection reset")
+            t.speed = 0
+            t.idleSince = Date()
+            t.idleLimit = Transfer.connectLimit
+            t.relay?.reset()
         case .running:
             guard !t.cancelRequested, !t.restartRequested else { return }
             t.restartRequested = true
@@ -524,13 +721,17 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    /// HTTP downloads report progress themselves; this keeps the totals fresh while they run.
+    /// HTTP downloads and streams aren't polled like jobs; this keeps their numbers and the totals
+    /// fresh while they run.
     private func scheduleTotals() {
         guard totalsTask == nil else { return }
         totalsTask = Task {
-            while transfers.contains(where: { $0.isRunning && $0.isHTTP }) {
+            var last = Date()
+            while transfers.contains(where: { $0.isRunning && ($0.isHTTP || $0.isStream) }) {
                 recomputeTotals()
                 try? await Task.sleep(nanoseconds: 500_000_000)
+                updateStreams(interval: max(0.1, Date().timeIntervalSince(last)))
+                last = Date()
             }
             totalsTask = nil
             recomputeTotals()
@@ -548,7 +749,7 @@ final class TransferManager: ObservableObject {
             t.lastError = nil
             if t.totalBytes > 0 { t.bytes = t.totalBytes }
             if t.filesTotal > 0 { t.filesDone = t.filesTotal }
-            if t.kind == .download, let url = t.localURL {
+            if t.kind == .download, !t.isPreview, let url = t.localURL {
                 // Makes the Downloads stack in the Dock bounce, like Safari does.
                 DistributedNotificationCenter.default().post(
                     name: Notification.Name("com.apple.DownloadFileFinished"), object: url.path)
@@ -573,6 +774,7 @@ final class TransferManager: ObservableObject {
         }
         // Callbacks (e.g. refreshing the browser) run after every outcome; a resumed transfer runs them again.
         t.completions.forEach { $0(status == .completed, message) }
+        if t.removeWhenStopped && status != .completed { remove(t) }
         recomputeTotals()
         waitingForConnection = transfers.contains { $0.status == .waiting }
     }
@@ -584,11 +786,20 @@ final class TransferManager: ObservableObject {
     }
 
     private func recomputeTotals() {
-        activeCount = transfers.filter(\.isActive).count
+        activeCount = transfers.filter { $0.isActive && !$0.isStream }.count
+        streamCount = transfers.filter { $0.isActive && $0.isStream }.count
         let running = transfers.filter(\.isRunning)
         totalSpeed = running.reduce(0) { $0 + $1.speed }
-        downloadSpeed = running.filter { $0.kind == .download }.reduce(0) { $0 + $1.speed }
+        downloadSpeed = running.filter { $0.kind == .download || $0.isStream }.reduce(0) { $0 + $1.speed }
         uploadSpeed = running.filter { $0.kind == .upload }.reduce(0) { $0 + $1.speed }
         transferringData = running.contains { $0.kind == .download || $0.kind == .upload }
+    }
+
+    /// "2 transfers, 1 stream" for the status bar.
+    var activeSummary: String {
+        var parts: [String] = []
+        if activeCount > 0 { parts.append("\(activeCount) transfer\(activeCount == 1 ? "" : "s")") }
+        if streamCount > 0 { parts.append("\(streamCount) stream\(streamCount == 1 ? "" : "s")") }
+        return parts.joined(separator: ", ")
     }
 }

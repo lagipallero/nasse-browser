@@ -7,7 +7,9 @@ Built on [rclone](https://rclone.org).
 
 - **Browse** your server in a folder tree with sortable columns.
 - **Upload, download and move** files and folders by dragging them. You can also rename and delete items and create folders.
-- **Stream videos** to VLC or another player without downloading them first.
+- **Stream videos** to VLC or another player without downloading them first. The Transfers window shows each stream, and
+  can end or reset it.
+- **Preview** files with the space bar, as in Finder (macOS only).
 - **Search** the opened folders as you type, or the whole server with Deep Search.
 - **Resume transfers** automatically when a lost connection comes back.
 - **Read-only mode** protects the files on the server: you can only add new ones, after confirming.

@@ -194,6 +194,12 @@ struct DeepSearchView: View {
             }
             .onChange(of: selection) { _, id in
                 if let id { reveal(id, activateBrowser: false) }
+                PreviewController.shared.selectionChanged(to: previewFile(id), in: .deepSearch)
+            }
+            .onKeyPress(.space, phases: .down) { _ in
+                let window = NSApp.windows.first { $0.identifier?.rawValue.hasPrefix("search") == true }
+                PreviewController.shared.toggle(previewFile(selection), from: .deepSearch, list: window?.firstResponder as? NSView)
+                return .handled
             }
             .overlay {
                 if !includeFolders && !includeFiles {
@@ -210,7 +216,7 @@ struct DeepSearchView: View {
                 Text(statusText).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
                 if selection != nil {
-                    Text("Click a result to show it in the browser; double-click to switch to it.")
+                    Text("Click a result to show it in the browser; double-click to switch to it. Space previews a file.")
                         .foregroundStyle(.tertiary)
                 }
             }
@@ -250,6 +256,11 @@ struct DeepSearchView: View {
         guard !q.isEmpty else { return }
         selection = nil
         search.start(q)
+    }
+
+    private func previewFile(_ id: SearchResult.ID?) -> PreviewFile? {
+        guard let r = search.results.first(where: { $0.id == id }) else { return nil }
+        return PreviewFile(path: r.path, name: r.name, isDir: r.isDir, size: r.size, modTime: r.modTime)
     }
 
     private func reveal(_ id: SearchResult.ID, activateBrowser: Bool) {

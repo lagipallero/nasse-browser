@@ -83,6 +83,9 @@ class Connection(QObject):
 
         self._stream_lock = threading.Lock()
         self._stream_base: str | None = None
+        # The secret part of stream URLs. It stays the same while the app runs, so a player's URL
+        # keeps working after a reconnect restarts the server.
+        self._stream_secret = uuid.uuid4().hex
         self.streaming_supported = True
 
         self._health = QTimer(self)
@@ -333,7 +336,7 @@ class Connection(QObject):
                 client = self.client
                 if client is None:
                     raise RcError("Not connected.")
-                secret = uuid.uuid4().hex
+                secret = self._stream_secret
                 try:
                     r = client.call("serve/start", {"type": "http", "fs": rfs(), "addr": "127.0.0.1:0",
                                                     "baseurl": "/" + secret, "dir_cache_time": "2s"})

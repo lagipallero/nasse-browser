@@ -350,9 +350,10 @@ final class BrowserController: NSObject, ObservableObject {
             browser.makeFirstResponder(outlineView)
         } else {
             // Bring the browser forward but keep the window the user is working in on top.
-            let current = NSApp.keyWindow
+            // (With a preview open, that's the main window; the preview itself is the key window.)
+            let current = [NSApp.mainWindow, NSApp.keyWindow]
             browser.orderFront(nil)
-            if let current, current !== browser { current.orderFront(nil) }
+            for case let window? in current where window !== browser { window.orderFront(nil) }
         }
     }
 
@@ -676,7 +677,8 @@ final class BrowserController: NSObject, ObservableObject {
     // MARK: - Opening files
 
     /// Opens files in the favourite app (VLC unless changed in Settings). The app gets a stream URL
-    /// from rclone's local HTTP server, so videos play and seek without downloading first.
+    /// from rclone's local HTTP server, so videos play and seek without downloading first. The
+    /// Transfers window shows the stream, and can end or reset it.
     /// If Settings says "system default app", this downloads and opens instead.
     func openInFavoriteApp(_ items: [RemoteItem]) {
         let files = items.filter { !$0.isDir }
@@ -700,12 +702,7 @@ final class BrowserController: NSObject, ObservableObject {
         }
         Task {
             do {
-                var urls: [URL] = []
-                for f in files { urls.append(try await app.streamURL(for: f.path)) }
-                let cfg = NSWorkspace.OpenConfiguration()
-                cfg.activates = true
-                _ = try await NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: cfg)
-                AppLog.shared.add(.info, .app, "Streaming \(files.count == 1 ? "“\(files[0].name)”" : "\(files.count) files") in \(OpenWith.displayName(of: appURL))")
+                try await TransferManager.shared.stream(files.map(\.path), in: appURL)
             } catch {
                 showError("Could not open in \(OpenWith.displayName(of: appURL))", error)
             }
@@ -723,6 +720,16 @@ final class BrowserController: NSObject, ObservableObject {
                 if ok { NSWorkspace.shared.open(dest) }
             }
         }
+    }
+
+    /// Space: previews the selected file (the last clicked one, if several are selected).
+    func previewSelection() {
+        PreviewController.shared.toggle(previewFile, from: .browser, list: outlineView)
+    }
+
+    private var previewFile: PreviewFile? {
+        guard let i = outlineView.item(atRow: outlineView.selectedRow) as? RemoteItem else { return nil }
+        return PreviewFile(path: i.path, name: i.name, isDir: i.isDir, size: i.size, modTime: i.modTime)
     }
 
     // MARK: - Transfers
@@ -1267,6 +1274,7 @@ extension BrowserController: NSOutlineViewDelegate {
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
         updateStatus()
+        PreviewController.shared.selectionChanged(to: previewFile, in: .browser)
     }
 }
 

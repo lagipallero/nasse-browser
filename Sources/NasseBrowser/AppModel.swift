@@ -52,6 +52,12 @@ struct ServerSettings: Codable, Equatable {
         return host.isEmpty ? "No server" : host
     }
 
+    /// "topi @ Nasse", or just the server's name when there's no username.
+    var accountName: String {
+        let user = username.trimmingCharacters(in: .whitespaces)
+        return user.isEmpty || !isComplete ? displayName : "\(user) @ \(displayName)"
+    }
+
     init() {}
 
     /// Tolerant decoding: settings saved by older versions may lack newer fields.
@@ -80,6 +86,7 @@ enum PrefKey {
     static let searchEnabled = "searchEnabled"
     static let readOnly = "readOnlyMode"
     static let openWith = "openWithApp"            // "" = VLC, "default" = system default app, else an app path
+    static let previewLimitMB = "previewLimitMB"   // larger files aren't downloaded for a space-bar preview
     static let deepSearchFolders = "deepSearchFolders"
     static let deepSearchFiles = "deepSearchFiles"
     static let vpnEnabled = "vpnEnabled"
@@ -103,6 +110,7 @@ enum PrefKey {
             searchEnabled: true,
             readOnly: false,
             openWith: "",
+            previewLimitMB: PreviewController.defaultLimitMB,
             deepSearchFolders: true,
             deepSearchFiles: true,
             vpnEnabled: false,
@@ -147,6 +155,9 @@ final class AppModel: ObservableObject {
     private var connectAttempt = 0
     /// Local read-only HTTP server (rclone `serve http`) used for streaming to VLC and resumable downloads.
     private var streamServer: Task<URL, Error>?
+    /// The secret part of stream URLs. It stays the same while the app runs, so a player's URL
+    /// keeps working after a reconnect restarts the server.
+    private let streamSecret = UUID().uuidString.lowercased()
 
     var client: RcClient? { daemon.client }
     var isConnected: Bool { connection == .connected }
@@ -461,7 +472,7 @@ final class AppModel: ObservableObject {
         if streamServer == nil {
             streamServer = Task { @MainActor in
                 guard let client = self.client else { throw RcError(message: "Not connected.") }
-                let secret = UUID().uuidString.lowercased()
+                let secret = self.streamSecret
                 let r = try await client.call("serve/start", [
                     "type": "http",
                     "fs": RemotePath.rootFs,

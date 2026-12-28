@@ -310,6 +310,7 @@ struct BrowserPreferences: View {
     @AppStorage(PrefKey.searchEnabled) private var searchEnabled = true
     @AppStorage(PrefKey.readOnly) private var readOnly = false
     @AppStorage(PrefKey.openWith) private var openWith = ""
+    @AppStorage(PrefKey.previewLimitMB) private var previewLimit = PreviewController.defaultLimitMB
 
     var body: some View {
         PrefPage {
@@ -330,6 +331,21 @@ struct BrowserPreferences: View {
                     }
                     .fixedSize()
                     Button("Choose App…", action: chooseApp)
+                }
+            }
+
+            PrefSection(title: "Preview",
+                        footer: "Press Space on a file in the browser or in Deep Search to preview it. The file is downloaded to a temporary folder, which is emptied when you quit nasse-browser. Larger files are not downloaded for a preview.") {
+                HStack(spacing: 6) {
+                    Text("Preview files up to")
+                    TextField("Size limit", value: $previewLimit, format: .number)
+                        .labelsHidden()
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 70)
+                        .onChange(of: previewLimit) { _, mb in previewLimit = PreviewController.clampedLimit(mb) }
+                    Text("MB")
+                    Stepper("Size limit", value: $previewLimit, in: PreviewController.limitRangeMB, step: 10)
+                        .labelsHidden()
                 }
             }
 
