@@ -346,7 +346,7 @@ class BrowserWindow(QMainWindow):
         self.busy.hide()
         self.read_only_label = QLabel("🔒 Read-only")
         self.read_only_label.setStyleSheet("color: #d97706;")
-        self.read_only_label.setToolTip("Read-only mode: every change to the server asks for confirmation")
+        self.read_only_label.setToolTip("Read-only mode: files on the server can’t be changed. Uploads ask first")
         self.transfer_button = QPushButton()
         self.transfer_button.setFlat(True)
         self.transfer_button.clicked.connect(self.show_transfers)
@@ -379,6 +379,7 @@ class BrowserWindow(QMainWindow):
         for a in (self.a_new_folder, self.a_upload, self.a_upload_dir, self.a_refresh, self.a_quick, self.a_deep,
                   self.a_expand_all, self.a_collapse_all):
             a.setEnabled(connected)
+        self._apply_read_only()
         self.search_field.setEnabled(connected)
         self.setWindowTitle(f"nasse-browser — {self.conn.server.display_name}" if self.conn.server.is_complete
                             else "nasse-browser")
@@ -491,9 +492,30 @@ class BrowserWindow(QMainWindow):
             if not on:
                 self.end_quick_search()
         elif key == "read_only":
-            self.read_only_label.setVisible(self.settings.get("read_only"))
+            self._apply_read_only()
         elif key == "server":
             self._on_state(self.conn.state)
+
+    # ================================================================ read-only mode
+
+    @property
+    def read_only(self) -> bool:
+        return self.settings.get("read_only")
+
+    def _apply_read_only(self) -> None:
+        """Grays out what read-only mode blocks: everything that changes the server except uploads."""
+        on, n = self.read_only, len(self.selected())
+        self.read_only_label.setVisible(on)
+        self.model.names_editable = not on
+        self.a_new_folder.setEnabled(self.conn.is_connected and not on)
+        self.a_rename.setEnabled(n == 1 and not on)
+        self.a_delete.setEnabled(n > 0 and not on)
+
+    def _changes_allowed(self) -> bool:
+        if self.read_only:
+            self.statusBar().showMessage("Read-only mode is on: files on the server can’t be changed "
+                                         "(Settings → Browser).", 5000)
+        return not self.read_only
 
     # ================================================================ selection & status
 
@@ -531,10 +553,11 @@ class BrowserWindow(QMainWindow):
             return
         sel = self.selected()
         enabled = bool(sel)
-        for a in (self.a_download, self.a_download_to, self.a_delete, self.a_open_default):
+        for a in (self.a_download, self.a_download_to, self.a_open_default):
             a.setEnabled(enabled)
+        self.a_delete.setEnabled(enabled and not self.read_only)
         self.a_open_player.setEnabled(any(not n.is_dir for n in sel))
-        self.a_rename.setEnabled(len(sel) == 1)
+        self.a_rename.setEnabled(len(sel) == 1 and not self.read_only)
         q = self.proxy.query
         if q and not sel:
             n = self._count_matches(QModelIndex())
@@ -813,10 +836,10 @@ class BrowserWindow(QMainWindow):
                 m.addAction(f"Collapse “{folder.name}” and Subfolders", lambda: self.collapse_tree(folder))
                 m.addSeparator()
             if len(items) == 1:
-                m.addAction("Rename", self.begin_rename)
+                m.addAction("Rename", self.begin_rename).setEnabled(not self.read_only)
                 m.addAction("Copy Server Address", lambda: self.copy_address(items[0]))
             m.addAction(self.a_delete.icon(), "Delete…" if len(items) == 1 else f"Delete {len(items)} Items…",
-                        lambda: self.delete(self.top_level(items)))
+                        lambda: self.delete(self.top_level(items))).setEnabled(not self.read_only)
             m.addSeparator()
         m.addAction(self.a_new_folder)
         m.addAction(self.a_upload)
@@ -935,8 +958,7 @@ class BrowserWindow(QMainWindow):
     def upload(self, paths: list[str], dir_path: str) -> None:
         local = [Path(p) for p in paths]
         names = [p.name for p in local]
-        if not names or not self._confirm_write(
-                f"Upload {self._count(names)} to {self._folder_label(dir_path)}.", names):
+        if not names:
             return
 
         def go(allowed: set[str]):
@@ -954,10 +976,15 @@ class BrowserWindow(QMainWindow):
                                       {"srcFs": str(p.parent), "srcRemote": p.name, "dstFs": rfs(), "dstRemote": dest},
                                       on_finish=lambda ok: self.refresh(dir_path))
 
-        self._resolve_conflicts(names, dir_path, go)
+        if self.read_only:
+            self._confirm_read_only_upload(names, dir_path, go)
+        else:
+            self._resolve_conflicts(names, dir_path, go)
 
     def transfer_remote(self, items: list[tuple[str, bool]], dir_path: str, copy: bool) -> None:
         """Server-side move/copy (drag & drop inside the browser)."""
+        if not self._changes_allowed():
+            return
         if any(is_dir and rwithin(dir_path, path) for path, is_dir in items):
             self.statusBar().showMessage("A folder can’t be moved into itself.", 4000)
             return
@@ -965,9 +992,6 @@ class BrowserWindow(QMainWindow):
         if not items:
             return
         names = [rname(p) for p, _ in items]
-        if not self._confirm_write(f"{'Copy' if copy else 'Move'} {self._count(names)} to "
-                                   f"{self._folder_label(dir_path)}.", names):
-            return
 
         def go(allowed: set[str]):
             for path, is_dir in items:
@@ -998,18 +1022,20 @@ class BrowserWindow(QMainWindow):
     # ================================================================ rename, delete, new folder
 
     def begin_rename(self) -> None:
+        if not self._changes_allowed():
+            return
         sel = self.tree.selectionModel().selectedRows(NAME)
         if len(sel) == 1:
             self.tree.edit(sel[0])
 
     def rename(self, node: Node, new_name: str) -> None:
+        if not self._changes_allowed():
+            return
         if "/" in new_name or new_name in (".", ".."):
             QMessageBox.warning(self, "Invalid name", "Names can’t contain “/”.")
             return
         if any(c is not node and c.name == new_name for c in (node.parent.children if node.parent else []) or []):
             QMessageBox.warning(self, "Name taken", f"The name “{new_name}” is already taken.")
-            return
-        if not self._confirm_write(f"Rename “{node.name}” to “{new_name}”."):
             return
         self._move_or_copy(node.path, node.is_dir, rjoin(rparent(node.path), new_name), False)
 
@@ -1017,16 +1043,12 @@ class BrowserWindow(QMainWindow):
         self.delete(self.top_level(self.selected()))
 
     def delete(self, nodes: list[Node]) -> None:
-        if not nodes or self.conn.client is None:
+        if not nodes or self.conn.client is None or not self._changes_allowed():
             return
-        read_only = self.settings.get("read_only")
         msg = f"Delete “{nodes[0].name}” from the server?" if len(nodes) == 1 else \
             f"Delete {len(nodes)} items from the server?"
         info = "This can’t be undone." + (" Folders are deleted with all their contents."
                                          if any(n.is_dir for n in nodes) else "")
-        if read_only:
-            msg = "Read-only mode: " + msg[0].lower() + msg[1:]
-            info += "\n\nRead-only mode is on (Settings → Browser)."
         box = QMessageBox(QMessageBox.Warning, "Delete", msg, parent=self)
         box.setInformativeText(info)
         delete_btn = box.addButton("Delete", QMessageBox.DestructiveRole)
@@ -1060,7 +1082,7 @@ class BrowserWindow(QMainWindow):
         run_async(work, done, lambda e: self._error("Could not delete", e))
 
     def new_folder(self) -> None:
-        if not self.conn.is_connected:
+        if not self.conn.is_connected or not self._changes_allowed():
             return
         self.end_quick_search()
         parent = self.target_folder()
@@ -1070,8 +1092,6 @@ class BrowserWindow(QMainWindow):
             name, n = "untitled folder", 2
             while name in names:
                 name, n = f"untitled folder {n}", n + 1
-            if not self._confirm_write(f"Create a new folder “{name}” in {self._folder_label(parent.path)}."):
-                return
             path = rjoin(parent.path, name)
             client = self.conn.client
 
@@ -1159,25 +1179,43 @@ class BrowserWindow(QMainWindow):
     def _folder_label(dir_path: str) -> str:
         return "the top folder" if not dir_path else f"“{rdisplay(dir_path)}”"
 
-    def _confirm_write(self, action: str, names: list[str] | None = None) -> bool:
-        """Read-only mode: ask before every change to the server (Cancel is the default)."""
-        if not self.settings.get("read_only"):
-            return True
-        info = action
-        if names:
-            shown = names[:6]
-            info += "\n\n" + "\n".join(f"• {n}" for n in shown)
-            if len(names) > len(shown):
-                info += f"\n• … and {len(names) - len(shown)} more"
-        info += "\n\nRead-only mode is on (Settings → Browser)."
-        box = QMessageBox(QMessageBox.Warning, "Read-only mode",
-                          "Read-only mode: allow this change to the server?", parent=self)
-        box.setInformativeText(info)
-        allow = box.addButton("Allow", QMessageBox.AcceptRole)
-        cancel = box.addButton(QMessageBox.Cancel)
-        box.setDefaultButton(cancel)
-        box.exec()
-        return box.clickedButton() is allow
+    def _confirm_read_only_upload(self, names: list[str], dir_path: str, proceed) -> None:
+        """Read-only mode: asks before adding files (Cancel is the default), then calls proceed(allowed).
+        Items that already exist on the server are left out, so nothing is replaced."""
+        client = self.conn.client
+        if client is None:
+            return
+
+        def bullets(items: list[str]) -> str:
+            more = f"\n• … and {len(items) - 6} more" if len(items) > 6 else ""
+            return "\n".join(f"• {n}" for n in items[:6]) + more
+
+        def ask(existing: set[str]) -> None:
+            new = [n for n in names if n not in existing]
+            skipped = [n for n in names if n in existing]
+            note = "\n\nRead-only mode is on (Settings → Browser)."
+            if not new:
+                QMessageBox.information(
+                    self, "Nothing to upload", f"Already in {self._folder_label(dir_path)}, and read-only mode "
+                    f"doesn’t replace existing items:\n\n{bullets(skipped)}{note}")
+                return
+            what = "this item" if len(new) == 1 else f"these {len(new)} items"
+            box = QMessageBox(QMessageBox.Warning, "Read-only mode",
+                              f"Read-only mode: add {what} to the server?", parent=self)
+            box.setInformativeText(
+                f"Upload to {self._folder_label(dir_path)}:\n\n{bullets(new)}"
+                + (f"\n\nAlready there, so not uploaded:\n\n{bullets(skipped)}" if skipped else "") + note)
+            upload = box.addButton("Upload", QMessageBox.AcceptRole)
+            cancel = box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(cancel)
+            box.exec()
+            if box.clickedButton() is upload:
+                proceed(set(new))
+
+        # Always ask the server: the list on screen may be out of date.
+        run_async(lambda: {e.get("Name") for e in
+                           client.call("operations/list", {"fs": rfs(), "remote": dir_path}).get("list") or []},
+                  ask, lambda e: self._error("Could not check what’s already in the folder", e))
 
     def _resolve_conflicts(self, names: list[str], dir_path: str, proceed) -> None:
         """Asks Replace / Skip / Stop for names that already exist, then calls proceed(allowed)."""

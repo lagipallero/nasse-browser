@@ -115,7 +115,7 @@ struct BrowserView: View {
             if readOnly {
                 Label("Read-only", systemImage: "lock.fill")
                     .foregroundStyle(.orange)
-                    .help("Read-only mode: every change to the server asks for confirmation (Settings → Browser)")
+                    .help("Read-only mode: files on the server can’t be changed. Uploads ask first (Settings → Browser)")
             }
             if transfers.activeCount > 0 {
                 Button {
@@ -413,13 +413,14 @@ struct BrowserCommands: Commands {
     @ObservedObject var browser = BrowserController.shared
     @ObservedObject var app = AppModel.shared
     @AppStorage(PrefKey.searchEnabled) var searchEnabled = true
+    @AppStorage(PrefKey.readOnly) var readOnly = false
     @Environment(\.openWindow) var openWindow
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
             Button("New Folder") { browser.newFolder() }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
-                .disabled(!app.isConnected)
+                .disabled(!app.isConnected || readOnly)
             Button("Upload Files…") { browser.chooseAndUpload() }
                 .keyboardShortcut("u")
                 .disabled(!app.isConnected)
@@ -432,9 +433,9 @@ struct BrowserCommands: Commands {
                 .disabled(!app.isConnected || !browser.hasSelection)
             Divider()
             Button("Rename") { browser.beginRename() }
-                .disabled(!app.isConnected || browser.selectionCount != 1)
+                .disabled(!app.isConnected || browser.selectionCount != 1 || readOnly)
             Button("Delete…") { browser.deleteSelection() }
-                .disabled(!app.isConnected || !browser.hasSelection)
+                .disabled(!app.isConnected || !browser.hasSelection || readOnly)
         }
         CommandGroup(after: .toolbar) {
             Button("Search") { browser.toggleSearch() }

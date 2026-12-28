@@ -314,7 +314,7 @@ struct BrowserPreferences: View {
     var body: some View {
         PrefPage {
             PrefSection(title: "Safety",
-                        footer: "Separately confirm every write to the server: uploads, moves and copies, renames, new folders and deletions. Downloading, streaming and browsing are not affected.") {
+                        footer: "Files on the server can’t be deleted, renamed, moved, copied or replaced, and folders can’t be created. You can still upload new files, after confirming each upload. Downloading, streaming and browsing are not affected.") {
                 Toggle("Read-only mode", isOn: $readOnly)
             }
 

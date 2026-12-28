@@ -294,6 +294,14 @@ class TransferManager(QObject):
             self._rerun(t)
 
     def _rerun(self, t: Transfer) -> None:
+        if t.kind in (MOVE, COPY) and self.settings.get("read_only"):
+            message = "Read-only mode is on, so this can’t continue. Turn it off in Settings → Browser, then resume."
+            if t.active:
+                self._finish(t, FAILED, message)
+            else:
+                t.status, t.error = FAILED, message
+                self._changed(t)
+            return
         t.attempts += 1
         applog.log.info(f"{t.describe()}: resuming (attempt {t.attempts})")
         self._run(t)

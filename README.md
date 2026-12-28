@@ -25,8 +25,9 @@ build it with `./build-linux.sh`, which writes `build/nasse-browser-linux.tar.gz
 - **Splash screen** while connecting at launch (and when reconnecting).
 - **Log window** (Window → Log, ⇧⌘L): rclone's own messages, errors from the server, connection changes,
   transfers and app errors. Filter, copy or save it.
-- **Read-only mode** (Settings → Browser): every write to the server (upload, move, copy, rename, new folder,
-  delete) asks for a separate confirmation, with Cancel as the default button. A lock in the status bar shows it's on.
+- **Read-only mode** (Settings → Browser): files on the server can't be deleted, renamed, moved, copied or
+  replaced, and folders can't be created. Uploading new files still works, after a confirmation with Cancel as the
+  default button; items that already exist are skipped. A lock in the status bar shows it's on.
 - **Transfers window** (⌥⌘L): live progress, speed, ETA and file counts for every upload, download and move,
   with Stop and Resume buttons. "Remove completed automatically" clears finished transfers from the list.
 - **Settings** (⌘,): server address, port, path, server type, username, and password (stored in the Keychain).

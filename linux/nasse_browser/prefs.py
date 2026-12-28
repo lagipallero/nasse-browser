@@ -520,8 +520,9 @@ class SettingsDialog(QDialog):
         read_only.setChecked(st.get("read_only"))
         read_only.toggled.connect(lambda on: st.set("read_only", on))
         a.addWidget(read_only)
-        a.addWidget(_note("Separately confirm every write to the server: uploads, moves and copies, renames, "
-                          "new folders and deletions. Downloading, streaming and browsing are not affected."))
+        a.addWidget(_note("Files on the server can’t be deleted, renamed, moved, copied or replaced, and folders can’t be "
+                          "created. You can still upload new files, after confirming each upload. Downloading, "
+                          "streaming and browsing are not affected."))
 
         opening = QGroupBox("Opening files")
         b = QVBoxLayout(opening)

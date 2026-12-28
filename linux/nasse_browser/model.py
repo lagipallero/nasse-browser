@@ -46,6 +46,7 @@ class RemoteModel(QAbstractItemModel):
         self.conn = connection
         self.root = Node("", "", True)
         self._loading = 0
+        self.names_editable = True               # off in read-only mode
 
     # ---------------------------------------------------------------- tree access
 
@@ -142,7 +143,7 @@ class RemoteModel(QAbstractItemModel):
         if not index.isValid():
             return base
         f = base | Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
-        if index.column() == NAME:
+        if index.column() == NAME and self.names_editable:
             f |= Qt.ItemIsEditable
         return f
 

@@ -32,6 +32,7 @@ final class BrowserController: NSObject, ObservableObject {
     private var suppressExpansionTracking = false
     private var loadingCount = 0 { didSet { isLoading = loadingCount > 0 } }
     private var contextItems: [RemoteItem] = []
+    private var namesEditable = true
 
     private enum Column {
         static let name = NSUserInterfaceItemIdentifier("name")
@@ -45,6 +46,7 @@ final class BrowserController: NSObject, ObservableObject {
 
     override private init() {
         super.init()
+        namesEditable = !readOnly
         setUpOutline()
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -55,6 +57,7 @@ final class BrowserController: NSObject, ObservableObject {
                     self.hidePatterns = patterns
                     self.applyFilters()
                 }
+                if self.namesEditable == self.readOnly { self.updateNameEditing() }
             }
         }
         NotificationCenter.default.addObserver(forName: .nasseConnectionRestored, object: nil, queue: .main) { [weak self] _ in
@@ -616,6 +619,7 @@ final class BrowserController: NSObject, ObservableObject {
     }
 
     private func beginRename(_ item: RemoteItem) {
+        guard changesAllowed() else { return }
         let row = outlineView.row(forItem: item)
         guard row >= 0 else { return }
         outlineView.scrollRowToVisible(row)
@@ -632,7 +636,7 @@ final class BrowserController: NSObject, ObservableObject {
     }
 
     func newFolder() {
-        guard app.isConnected, let client = app.client else { return }
+        guard app.isConnected, let client = app.client, changesAllowed() else { return }
         endSearch()
         let parent = targetFolder
         Task {
@@ -642,7 +646,6 @@ final class BrowserController: NSObject, ObservableObject {
             var n = 2
             while names.contains(name) { name = "untitled folder \(n)"; n += 1 }
             let path = RemotePath.join(parent.path, name)
-            guard await confirmWrite("Create a new folder “\(name)” in \(folderLabel(parent.path)).") else { return }
             do {
                 try await client.call("operations/mkdir", ["fs": RemotePath.rootFs, "remote": path])
             } catch {
@@ -780,13 +783,13 @@ final class BrowserController: NSObject, ObservableObject {
     }
 
     /// Uploads local files/folders into a remote folder, asking before replacing existing items.
+    /// In read-only mode it asks before any upload, and only adds: existing items are never replaced.
     func upload(_ urls: [URL], to dirPath: String) {
         guard !urls.isEmpty else { return }
         Task {
             let names = urls.map(\.lastPathComponent)
-            guard await confirmWrite("Upload \(names.count == 1 ? "1 item" : "\(names.count) items") to \(folderLabel(dirPath)).",
-                                     items: names) else { return }
-            guard let allowed = await resolveConflicts(names, in: dirPath) else { return }
+            guard let allowed = readOnly ? await confirmReadOnlyUpload(names, to: dirPath)
+                                         : await resolveConflicts(names, in: dirPath) else { return }
             for url in urls where allowed.contains(url.lastPathComponent) {
                 let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                 let dest = RemotePath.join(dirPath, url.lastPathComponent)
@@ -814,11 +817,9 @@ final class BrowserController: NSObject, ObservableObject {
     /// Moves or copies remote items into another remote folder (server-side when the server supports it).
     func transferRemote(_ items: [(path: String, isDir: Bool)], to dirPath: String, copy: Bool) {
         let items = items.filter { RemotePath.parent($0.path) != dirPath }
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, changesAllowed() else { return }
         Task {
             let names = items.map { RemotePath.name($0.path) }
-            let count = names.count == 1 ? "1 item" : "\(names.count) items"
-            guard await confirmWrite("\(copy ? "Copy" : "Move") \(count) to \(folderLabel(dirPath)).", items: names) else { return }
             guard let allowed = await resolveConflicts(names, in: dirPath) else { return }
             for item in items where allowed.contains(RemotePath.name(item.path)) {
                 moveOrCopy(path: item.path, isDir: item.isDir, to: RemotePath.join(dirPath, RemotePath.name(item.path)), copy: copy)
@@ -847,29 +848,22 @@ final class BrowserController: NSObject, ObservableObject {
     }
 
     private func rename(_ item: RemoteItem, to newName: String) {
-        let dest = RemotePath.join(RemotePath.parent(item.path), newName)
-        Task {
-            guard await confirmWrite("Rename “\(item.name)” to “\(newName)”.") else {
-                outlineView.reloadItem(item)        // put the old name back in the list
-                return
-            }
-            moveOrCopy(path: item.path, isDir: item.isDir, to: dest, copy: false)
+        guard changesAllowed() else {
+            outlineView.reloadItem(item)        // put the old name back in the list
+            return
         }
+        let dest = RemotePath.join(RemotePath.parent(item.path), newName)
+        moveOrCopy(path: item.path, isDir: item.isDir, to: dest, copy: false)
     }
 
     private func delete(_ items: [RemoteItem]) {
-        guard !items.isEmpty, let client = app.client else { return }
+        guard !items.isEmpty, let client = app.client, changesAllowed() else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = items.count == 1
             ? "Delete “\(items[0].name)” from the server?"
             : "Delete \(items.count) items from the server?"
         alert.informativeText = "This can’t be undone." + (items.contains(where: \.isDir) ? " Folders are deleted with all their contents." : "")
-        if readOnly {
-            alert.icon = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Read-only")
-            alert.messageText = "Read-only mode: " + alert.messageText.prefix(1).lowercased() + alert.messageText.dropFirst()
-            alert.informativeText += "\n\nRead-only mode is on (Settings → Browser)."
-        }
         alert.addButton(withTitle: "Delete").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         Task {
@@ -897,25 +891,64 @@ final class BrowserController: NSObject, ObservableObject {
 
     var readOnly: Bool { UserDefaults.standard.bool(forKey: PrefKey.readOnly) }
 
-    /// In read-only mode, asks before a change to the server. Cancel is the default button,
-    /// so pressing Return or Esc never writes. Returns true right away when read-only mode is off.
-    private func confirmWrite(_ action: String, items names: [String] = []) async -> Bool {
-        guard readOnly else { return true }
+    /// Read-only mode blocks every change except adding files (see `upload`). Beeps if it's on.
+    private func changesAllowed() -> Bool {
+        if readOnly { NSSound.beep() }
+        return !readOnly
+    }
+
+    /// Names in the list can be edited (to rename) only when read-only mode is off.
+    private func updateNameEditing() {
+        namesEditable = !readOnly
+        let col = outlineView.column(withIdentifier: Column.name)
+        guard col >= 0 else { return }
+        outlineView.enumerateAvailableRowViews { rowView, _ in
+            if let tf = (rowView.view(atColumn: col) as? NSTableCellView)?.textField { self.setEditable(tf) }
+        }
+    }
+
+    private func setEditable(_ nameField: NSTextField) {
+        nameField.isSelectable = namesEditable      // first: turning this off also turns off editing
+        nameField.isEditable = namesEditable
+    }
+
+    /// Read-only mode: asks before adding files. Items that already exist on the server are left out,
+    /// so nothing is replaced. Returns the names to upload, or nil for none. Cancel is the default
+    /// button, so pressing Return or Esc never writes.
+    private func confirmReadOnlyUpload(_ names: [String], to dirPath: String) async -> Set<String>? {
+        guard let client = app.client else { return nil }
+        // Always ask the server: the list on screen may be out of date.
+        let existing: Set<String>
+        do {
+            let r = try await client.call("operations/list", ["fs": RemotePath.rootFs, "remote": dirPath])
+            existing = Set((r["list"] as? [[String: Any]] ?? []).compactMap { $0["Name"] as? String })
+        } catch {
+            showError("Could not check what’s already in the folder", error)
+            return nil
+        }
+        let new = names.filter { !existing.contains($0) }
+        let skipped = names.filter(existing.contains)
+
+        func list(_ names: [String]) -> String {
+            let more = names.count > 6 ? "\n• … and \(names.count - 6) more" : ""
+            return names.prefix(6).map { "• \($0)" }.joined(separator: "\n") + more
+        }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.icon = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Read-only")
-        alert.messageText = "Read-only mode: allow this change to the server?"
-        var info = action
-        if !names.isEmpty {
-            let shown = names.prefix(6).map { "• \($0)" }
-            info += "\n\n" + shown.joined(separator: "\n")
-            if names.count > shown.count { info += "\n• … and \(names.count - shown.count) more" }
+        let note = "\n\nRead-only mode is on (Settings → Browser)."
+        guard !new.isEmpty else {
+            alert.messageText = "Nothing to upload"
+            alert.informativeText = "Already in \(folderLabel(dirPath)), and read-only mode doesn’t replace existing items:\n\n\(list(skipped))" + note
+            _ = await present(alert)
+            return nil
         }
-        info += "\n\nRead-only mode is on (Settings → Browser)."
-        alert.informativeText = info
+        alert.messageText = "Read-only mode: add \(new.count == 1 ? "this item" : "these \(new.count) items") to the server?"
+        alert.informativeText = "Upload to \(folderLabel(dirPath)):\n\n\(list(new))"
+            + (skipped.isEmpty ? "" : "\n\nAlready there, so not uploaded:\n\n\(list(skipped))") + note
         alert.addButton(withTitle: "Cancel")                    // default (Return)
-        alert.addButton(withTitle: "Allow").hasDestructiveAction = true
-        return await present(alert) == .alertSecondButtonReturn
+        alert.addButton(withTitle: "Upload")
+        return await present(alert) == .alertSecondButtonReturn ? Set(new) : nil
     }
 
     private func folderLabel(_ dirPath: String) -> String {
@@ -1027,8 +1060,9 @@ extension BrowserController: NSMenuDelegate {
             contextItems = []
         }
 
-        func add(_ title: String, _ action: Selector, symbol: String? = nil) {
-            let mi = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        // An item without an action is grayed out.
+        func add(_ title: String, _ action: Selector, symbol: String? = nil, enabled: Bool = true) {
+            let mi = NSMenuItem(title: title, action: enabled ? action : nil, keyEquivalent: "")
             mi.target = self
             if let symbol { mi.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
             menu.addItem(mi)
@@ -1053,14 +1087,14 @@ extension BrowserController: NSMenuDelegate {
                 menu.addItem(.separator())
             }
             if contextItems.count == 1 {
-                add("Rename", #selector(menuRename(_:)), symbol: "pencil")
+                add("Rename", #selector(menuRename(_:)), symbol: "pencil", enabled: !readOnly)
                 add("Copy Server Address", #selector(menuCopyPath(_:)), symbol: "link")
             }
             add(contextItems.count == 1 ? "Delete…" : "Delete \(contextItems.count) Items…",
-                #selector(menuDelete(_:)), symbol: "trash")
+                #selector(menuDelete(_:)), symbol: "trash", enabled: !readOnly)
             menu.addItem(.separator())
         }
-        add("New Folder", #selector(menuNewFolder(_:)), symbol: "folder.badge.plus")
+        add("New Folder", #selector(menuNewFolder(_:)), symbol: "folder.badge.plus", enabled: !readOnly)
         add("Upload Files…", #selector(menuUpload(_:)), symbol: "arrow.up.circle")
         menu.addItem(.separator())
         add("Refresh", #selector(menuRefresh(_:)), symbol: "arrow.clockwise")
@@ -1130,7 +1164,7 @@ extension BrowserController: NSOutlineViewDataSource {
         let targetPath = target?.path ?? ""
 
         if let dragged = internalItems(info) {
-            guard !dragged.isEmpty else { return [] }
+            guard !dragged.isEmpty, !readOnly else { return [] }
             // Can't drop a folder into itself or its own subfolder.
             if dragged.contains(where: { $0.isDir && RemotePath.isWithin(targetPath, $0.path) }) { return [] }
             // Nothing to do if everything already lives in the target folder.
@@ -1165,6 +1199,7 @@ extension BrowserController: NSOutlineViewDelegate {
         switch id {
         case Column.name:
             tf.stringValue = item.name
+            setEditable(tf)
             cell.imageView?.image = FileTypeInfo.icon(name: item.name, isDir: item.isDir)
         case Column.date:
             tf.stringValue = item.modTime.map { Fmt.date.string(from: $0) } ?? "--"

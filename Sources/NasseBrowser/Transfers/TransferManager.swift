@@ -379,6 +379,11 @@ final class TransferManager: ObservableObject {
     }
 
     private func rerun(_ t: Transfer) {
+        if t.kind == .move || t.kind == .copy, UserDefaults.standard.bool(forKey: PrefKey.readOnly) {
+            let message = "Read-only mode is on, so this can’t continue. Turn it off in Settings → Browser, then resume."
+            if t.isActive { finish(t, .failed(message)) } else { t.status = .failed(message) }
+            return
+        }
         t.attempts += 1
         AppLog.shared.add(.info, .app, "\(t.logDescription): resuming (attempt \(t.attempts))")
         run(t)

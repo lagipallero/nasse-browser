@@ -78,7 +78,8 @@ The features match the Mac version:
   (for example, a VPN that's down).
 - **Settings** (Ctrl+,):
   - Server: nickname, address, port, path, server type, login, self-signed certificates.
-  - Read-only mode: every write asks for its own confirmation.
+  - Read-only mode: nothing on the server can be deleted, renamed, moved, copied or replaced. New files can still be
+    uploaded, after a confirmation.
   - The player command, the hidden-name patterns (default `.*, #*`) and the quick-search switch.
   - Download folder, parallel transfers, and hiding move/rename operations.
 - **Log** (Ctrl+Shift+L): rclone's messages, server errors, connection changes and transfers.
