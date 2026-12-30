@@ -27,8 +27,24 @@ final class SynologySharing: ObservableObject {
     @Published private(set) var sharedItems: [String: Bool] = [:] {
         didSet { if sharedItems != oldValue { BrowserController.shared.updateSharedMarks() } }
     }
-    /// Why the shared items can't be listed; shown in Settings.
+    /// Why the shared items can't be listed; shown in Settings and in the connection status.
     @Published private(set) var sharedItemsProblem: String?
+    /// For the connection status.
+    @Published private(set) var isLoggedIn = false
+    /// How DSM's 2-factor login went.
+    enum TwoFactor {
+        case unknown, notNeeded, codeNeeded
+        /// DSM remembers this Mac and doesn't ask for a code.
+        case remembered
+        /// A code was accepted, but DSM will ask again.
+        case accepted
+    }
+    @Published private(set) var twoFactor = TwoFactor.unknown
+    /// DSM refused the login, and it isn't tried again by itself.
+    var isLoginRefused: Bool { loginRefused }
+
+    /// Logged in before, but the last request got no answer.
+    @Published private(set) var isNotAnswering = false
 
     /// What a session with DSM depends on; a change means starting over.
     private struct Config: Equatable {
@@ -100,7 +116,8 @@ final class SynologySharing: ObservableObject {
         return c.url
     }
 
-    private var publicAddress: URL? {
+    /// What public links start with: opens Synology Drive from the internet.
+    var publicAddress: URL? {
         SynologyAddress.url(from: setting(PrefKey.publicAddress) ?? defaultPublicAddress ?? "", dsmPorts: false)
     }
 
@@ -179,6 +196,9 @@ final class SynologySharing: ObservableObject {
         loginRefused = false
         sharedItems = [:]
         sharedItemsProblem = nil
+        isLoggedIn = false
+        isNotAnswering = false
+        twoFactor = .unknown
         client = nil
         clientConfig = nil
         status = .unknown
@@ -207,9 +227,15 @@ final class SynologySharing: ObservableObject {
         loginTask = task
         defer { if loginTask == task { loginTask = nil } }
         let c = try await task.value
-        if c === client && loginRefused {
-            loginRefused = false
-            refreshSharedItems()
+        if c === client {
+            if !isLoggedIn {
+                isLoggedIn = true
+                app.refreshStorage()
+            }
+            if loginRefused {
+                loginRefused = false
+                refreshSharedItems()
+            }
         }
         return c
     }
@@ -248,9 +274,13 @@ final class SynologySharing: ObservableObject {
                 if let newDevice, !noKeychain {
                     await Task.detached { Keychain.saveSecret("\(account)\t\(newDevice)", account: "dsm-device") }.value
                 }
+                if c === client {
+                    twoFactor = code != nil ? (newDevice == nil ? .accepted : .remembered) : deviceID != nil ? .remembered : .notNeeded
+                }
                 AppLog.shared.add(.info, .app, "Logged in to DSM as \(config.user)")
                 return c
             } catch DSMError.codeNeeded(let wrong) where !background {
+                if c === client { twoFactor = .codeNeeded }
                 guard let entered = askForCode(user: config.user, wrong: wrong) else { throw CancellationError() }
                 code = entered
             }
@@ -279,7 +309,10 @@ final class SynologySharing: ObservableObject {
         do {
             return try await work(c)
         } catch let error as DSMError where error.sessionEnded {
-            if c === client { client = nil }
+            if c === client {
+                client = nil
+                isLoggedIn = false
+            }
             return try await work(try await loggedInClient(background: background))
         }
     }
@@ -287,9 +320,22 @@ final class SynologySharing: ObservableObject {
     /// For the Test button in Settings: logs in from scratch.
     func test() async throws {
         client = nil
+        isLoggedIn = false
         defer { if !isSynology { refresh() } }      // keep checking automatically
         _ = try await loggedInClient()
         refreshSharedItems()
+    }
+
+    /// Used and total space, as DSM reports it; nil if it doesn't. Only asked with a login that's
+    /// there anyway: an account without File Station gets an error that looks like an ended session.
+    func storage() async -> Storage? {
+        guard isLoggedIn, let client else { return nil }
+        do {
+            return try await client.storage()
+        } catch {
+            AppLog.shared.add(.info, .app, "DSM doesn’t tell how much space is used: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     // MARK: Shared items (the link symbols)
@@ -337,6 +383,7 @@ final class SynologySharing: ObservableObject {
             }
             sharedItems = items
             sharedItemsProblem = nil
+            isNotAnswering = false
             return true
         } catch let error as DSMError {
             guard !Task.isCancelled else { return true }
@@ -344,7 +391,8 @@ final class SynologySharing: ObservableObject {
             switch error {
             case .codeNeeded:
                 loginRefused = true
-                problem += " Click Test to enter it."
+                twoFactor = .codeNeeded
+                problem += " Click Test in Settings → Sharing to enter it."
             case .login: loginRefused = true
             default: break
             }
@@ -352,8 +400,10 @@ final class SynologySharing: ObservableObject {
                 AppLog.shared.add(.warning, .app, "Can’t list what is shared in Synology Drive: \(problem)")
             }
             sharedItemsProblem = problem
+            isNotAnswering = false
             return true
         } catch {
+            if !Task.isCancelled && !(error is CancellationError) { isNotAnswering = true }
             return false
         }
     }

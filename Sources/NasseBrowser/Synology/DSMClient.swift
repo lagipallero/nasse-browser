@@ -74,6 +74,7 @@ actor DSMClient {
     static let driveAPI = "SYNO.SynologyDrive.AdvanceSharing"
     private static let filesAPI = "SYNO.SynologyDrive.Files"
     private static let authAPI = "SYNO.API.Auth"
+    private static let sharesAPI = "SYNO.FileStation.List"
 
     private struct API {
         let path: String
@@ -102,7 +103,7 @@ actor DSMClient {
     func discover() async throws -> Bool {
         var c = URLComponents(url: endpoint("entry.cgi"), resolvingAgainstBaseURL: false)!
         c.queryItems = ["api": "SYNO.API.Info", "version": "1", "method": "query",
-                        "query": "\(Self.authAPI),\(Self.driveAPI),\(Self.filesAPI)"].map { URLQueryItem(name: $0, value: $1) }
+                        "query": "\(Self.authAPI),\(Self.driveAPI),\(Self.filesAPI),\(Self.sharesAPI)"].map { URLQueryItem(name: $0, value: $1) }
         let (data, response) = try await http.send(URLRequest(url: c.url!))
         guard response.statusCode == 200,
               let r = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -194,6 +195,24 @@ actor DSMClient {
             if items.count < pageSize { break }
         }
         return out
+    }
+
+    /// Used and total bytes of the volumes that hold the shared folders this account sees.
+    /// ("list_share" in Synology's "File Station API Guide". It needs the right to use File Station.)
+    func storage() async throws -> Storage? {
+        guard let api = apis?[Self.sharesAPI] else { return nil }
+        let r = try await post(api.path, Self.sharesAPI, version: min(2, api.maxVersion), method: "list_share",
+                               ["additional": #"["real_path","volume_status"]"#])
+        var volumes: [String: Storage] = [:]        // several shared folders can be on the same volume
+        for share in r["shares"] as? [[String: Any]] ?? [] {
+            guard let more = share["additional"] as? [String: Any], let v = more["volume_status"] as? [String: Any],
+                  let free = (v["freespace"] as? NSNumber)?.int64Value, let total = (v["totalspace"] as? NSNumber)?.int64Value,
+                  total > 0, (0...total).contains(free) else { continue }
+            let volume = (more["real_path"] as? String)?.split(separator: "/").first.map(String.init) ?? "\(total)"
+            volumes[volume] = Storage(used: total - free, total: total)
+        }
+        guard !volumes.isEmpty else { return nil }
+        return Storage(used: volumes.values.reduce(0) { $0 + $1.used }, total: volumes.values.reduce(0) { $0 + $1.total })
     }
 
     private func link(from r: [String: Any]) -> DriveLink? {

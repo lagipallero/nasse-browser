@@ -167,6 +167,9 @@ struct BrowserView: View {
             Button { browser.refreshAll() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .help("Refresh (⌘R)")
                 .disabled(!app.isConnected)
+            Button { Task { await app.reconnect() } } label: { Label("Reconnect", systemImage: "bolt.horizontal.circle") }
+                .help("Reconnect to the server (⇧⌘R)")
+                .disabled(!app.canReconnect)
             Button { openWindow(id: "transfers") } label: {
                 Label("Transfers", systemImage: "arrow.up.arrow.down.circle")
                     .overlay(alignment: .topTrailing) {
@@ -234,7 +237,7 @@ struct ConnectionStatusPill: View {
     @ObservedObject private var app = AppModel.shared
     @ObservedObject private var transfers = TransferManager.shared
     @ObservedObject private var vpn = VPNManager.shared
-    @Environment(\.openSettings) private var openSettings
+    @ObservedObject private var sharing = SynologySharing.shared
     @State private var showDetails = false
 
     var body: some View {
@@ -256,7 +259,12 @@ struct ConnectionStatusPill: View {
         }
         .buttonStyle(.plain)
         .help("Server connection: click for details")
-        .popover(isPresented: $showDetails, arrowEdge: .bottom) { details }
+        .popover(isPresented: $showDetails, arrowEdge: .bottom) {
+            details.onAppear {           // asks now, so the status is current
+                sharing.refreshSharedItems()
+                app.refreshStorage()
+            }
+        }
     }
 
     private var unreachable: Bool {
@@ -294,37 +302,30 @@ struct ConnectionStatusPill: View {
                 vpnSection
                 Divider()
             }
-            HStack(spacing: 8) {
-                Circle().fill(color).frame(width: 10, height: 10)
-                Text("Server: " + stateText).font(.headline)
+            serverSection
+            if showsDrive {
+                Divider()
+                driveSection
             }
+        }
+        .padding(14)
+        .frame(width: 360, alignment: .leading)
+    }
+
+    private var serverSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            title("Server: " + stateText) { Circle().fill(color).frame(width: 10, height: 10) }
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
                 row("Server", app.settings.isComplete ? app.settings.url : "—")
                 row("User", app.settings.username.isEmpty ? "—" : app.settings.username)
+                if let s = app.storage { row("Quota", "\(Fmt.bytes(s.used)) / \(Fmt.bytes(s.total)) used") }
                 row("Response time", app.serverBusy ? "slow (busy with transfers)" : app.latencyMs.map { "\($0) ms" } ?? "—")
-                row("Download speed", Fmt.speedFixed(transfers.downloadSpeed))
-                row("Upload speed", Fmt.speedFixed(transfers.uploadSpeed))
                 row("Last checked", app.lastHealthCheck.map { Self.relative.localizedString(for: $0, relativeTo: Date()) } ?? "—")
                 row("rclone", app.rcloneVersion.isEmpty ? "—" : app.rcloneVersion)
                 if case .failed(let msg) = app.connection { row("Error", msg) }
             }
             .font(.callout)
-            Text("Checked every 5 seconds; no answer within 6 seconds counts as offline, unless transfers are still moving data (then the server is busy, not offline).")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button("Reconnect") {
-                    showDetails = false
-                    Task { await app.connect() }
-                }
-                .disabled(!app.settings.isComplete || app.connection == .connecting)
-                Button("Settings…") {
-                    showDetails = false
-                    openSettings()
-                }
-            }
         }
-        .padding(14)
-        .frame(width: 360, alignment: .leading)
     }
 
     private var vpnColor: Color {
@@ -338,10 +339,8 @@ struct ConnectionStatusPill: View {
 
     private var vpnSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: vpn.isUp ? "lock.shield.fill" : "lock.shield")
-                    .foregroundStyle(vpnColor)
-                Text("VPN: " + vpn.stateText).font(.headline).lineLimit(2)
+            title("VPN: " + vpn.stateText) {
+                Image(systemName: vpn.isUp ? "lock.shield.fill" : "lock.shield").foregroundStyle(vpnColor)
             }
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
                 row("Config", vpn.configName.isEmpty ? "—" : vpn.configName)
@@ -353,17 +352,69 @@ struct ConnectionStatusPill: View {
                 }
             }
             .font(.callout)
-            HStack {
-                if vpn.isUp {
-                    Button("Disconnect VPN") { vpn.disconnect() }
-                } else {
-                    Button("Connect VPN") {
-                        showDetails = false
-                        Task { await app.connect() }
+        }
+    }
+
+    // MARK: Synology Drive
+
+    /// Not for other servers, or when it's turned off in Settings.
+    private var showsDrive: Bool {
+        app.settings.isComplete && sharing.isEnabled && sharing.status != .notSynology
+    }
+
+    private var driveState: (text: String, color: Color) {
+        if unreachable { return ("Not responding (offline)", .red) }
+        guard app.isConnected else { return app.connection == .connecting ? ("Connecting…", .yellow) : ("Not connected", .gray) }
+        switch sharing.status {
+        case .unknown, .checking: return ("Connecting…", .yellow)
+        case .unreachable: return ("DSM isn’t answering", .red)
+        case .synology(drive: false): return ("Not installed or running", .orange)
+        case .synology(drive: true):
+            if sharing.sharedItemsProblem != nil { return ("Not connected", .orange) }
+            if sharing.isNotAnswering { return ("DSM isn’t answering", .red) }
+            return sharing.isLoggedIn ? ("Connected", .green) : ("Logging in…", .yellow)
+        case .notSynology: return ("Not a Synology NAS", .gray)
+        }
+    }
+
+    private var loginText: String {
+        if sharing.isLoggedIn { return "Logged in" }
+        if sharing.twoFactor == .codeNeeded { return "Waiting for a 2-factor code" }
+        if sharing.isLoginRefused { return "Refused" }
+        return driveState.text == "Logging in…" ? "Logging in…" : "Not logged in"
+    }
+
+    private var twoFactorText: String {
+        switch sharing.twoFactor {
+        case .unknown: "—"
+        case .notNeeded: "Not used"
+        case .codeNeeded: "Code needed"
+        case .remembered: "This Mac is remembered"
+        case .accepted: "Code accepted, asked again next time"
+        }
+    }
+
+    private var driveSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            title("Synology Drive: " + driveState.text) { Circle().fill(driveState.color).frame(width: 10, height: 10) }
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+                row("DSM", sharing.lanURL?.absoluteString ?? "—")
+                if let url = sharing.publicAddress {
+                    row("Public address") {
+                        Link(url.absoluteString, destination: url)
+                            .help("Open Synology Drive’s public address in your web browser")
                     }
-                    .disabled(!vpn.enabled)
                 }
+                row("User", sharing.username.isEmpty ? "—" : sharing.username)
+                row("Login", loginText)
+                row("2-factor login", twoFactorText)
+                if sharing.isLoggedIn {
+                    let links = sharing.sharedItems.values.filter { $0 }.count
+                    row("Shared", "\(sharing.sharedItems.count) item\(sharing.sharedItems.count == 1 ? "" : "s"), \(links) with a public link")
+                }
+                if let problem = sharing.sharedItemsProblem { row("Error", problem) }
             }
+            .font(.callout)
         }
     }
 
@@ -378,10 +429,22 @@ struct ConnectionStatusPill: View {
         }
     }
 
+    private func title(_ text: String, @ViewBuilder icon: () -> some View) -> some View {
+        HStack(spacing: 8) {
+            icon().frame(width: 14)
+            Text(text).font(.headline).lineLimit(2)
+        }
+    }
+
     private func row(_ k: String, _ v: String) -> some View {
+        row(k) { Text(v).textSelection(.enabled).lineLimit(4).fixedSize(horizontal: false, vertical: true) }
+    }
+
+    private func row(_ k: String, @ViewBuilder _ value: () -> some View) -> some View {
         GridRow {
-            Text(k).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
-            Text(v).textSelection(.enabled).lineLimit(3)
+            // The same width in every section, so the values line up from top to bottom.
+            Text(k).foregroundStyle(.secondary).lineLimit(1).frame(width: 92, alignment: .trailing)
+            value()
         }
     }
 
@@ -545,6 +608,9 @@ struct BrowserCommands: Commands {
             Button("Refresh") { browser.refreshAll() }
                 .keyboardShortcut("r")
                 .disabled(!app.isConnected)
+            Button("Reconnect") { Task { await app.reconnect() } }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!app.canReconnect)
             Divider()
             Toggle("Show Hidden Items", isOn: $showHidden)
                 .keyboardShortcut(".", modifiers: [.command, .shift])      // as in Finder

@@ -74,6 +74,12 @@ struct ServerSettings: Codable, Equatable {
     }
 }
 
+/// Bytes on the server.
+struct Storage: Equatable, Sendable {
+    var used: Int64
+    var total: Int64
+}
+
 enum PrefKey {
     static let server = "serverSettings"
     static let loginMissing = "serverLoginMissing"  // imported settings: the login hasn't been entered yet
@@ -165,6 +171,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var latencyMs: Int?
     @Published private(set) var lastHealthCheck: Date?
     private var healthTask: Task<Void, Never>?
+    /// Nil if the server doesn't tell.
+    @Published private(set) var storage: Storage?
+    private var lastStorageCheck = Date.distantPast
 
     let daemon = RcloneDaemon()
     private var connectAttempt = 0
@@ -233,7 +242,45 @@ final class AppModel: ObservableObject {
         AppLog.shared.add(.info, .app, "Disconnected from \(settings.url) (and the VPN), as asked. Not reconnecting until you connect again.")
     }
 
+    var canReconnect: Bool { settings.isComplete && connection != .connecting }
+
+    /// "Reconnect": connects the server again, the VPN if it's down, and Synology Drive.
+    func reconnect() async {
+        guard canReconnect else { return }
+        // A refused DSM login isn't tried again by itself, but now it was asked for.
+        if SynologySharing.shared.sharedItemsProblem != nil { SynologySharing.shared.reset() }
+        await connect()
+    }
+
+    /// Asks the server how much space is used: after connecting, and when the connection status is
+    /// opened. One small request, as the server keeps count; adding up all files would take listing them all.
+    func refreshStorage() {
+        guard isConnected, let client, storage == nil || Date().timeIntervalSince(lastStorageCheck) > 30 else { return }
+        lastStorageCheck = Date()
+        let id = connectionID
+        Task {
+            // WebDAV's own way (RFC 4331). Not every server has it.
+            var new: Storage?
+            var source = "WebDAV"
+            if let r = try? await client.call("operations/about", ["fs": RemotePath.rootFs], quiet: true),
+               let used = (r["used"] as? NSNumber)?.int64Value, used >= 0 {
+                let total = (r["total"] as? NSNumber)?.int64Value ?? (r["free"] as? NSNumber).map { used + max(0, $0.int64Value) } ?? 0
+                if total > 0 && total >= used { new = Storage(used: used, total: total) }
+            }
+            if new == nil {
+                source = "DSM"
+                new = await SynologySharing.shared.storage()
+            }
+            guard id == connectionID, isConnected else { return }
+            if let new, storage == nil {
+                AppLog.shared.add(.info, .app, "Server space: \(Fmt.bytes(new.used)) of \(Fmt.bytes(new.total)) used (from \(source))")
+            }
+            if let new { storage = new }         // no answer right now: keep the last one
+        }
+    }
+
     private func stopServer() {
+        storage = nil
         connectAttempt += 1                      // a connection still in progress is dropped
         retryTask?.cancel()
         retryTask = nil
@@ -359,6 +406,8 @@ final class AppModel: ObservableObject {
                               + "\(settings.url) in \(Int(Date().timeIntervalSince(connectStart) * 1000)) ms (rclone \(rcloneVersion), server answered in \(latencyMs ?? 0) ms)")
             refusedAttempts = 0
             startHealthMonitor()
+            storage = nil
+            refreshStorage()
             SynologySharing.shared.refresh()
         } catch {
             guard attempt == connectAttempt else { return }

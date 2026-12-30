@@ -215,9 +215,6 @@ final class TransferManager: ObservableObject {
     @Published private(set) var activeCount = 0
     @Published private(set) var streamCount = 0
     @Published private(set) var totalSpeed: Double = 0
-    /// Live speeds of running downloads / uploads (moves on the server don't pass through here).
-    @Published private(set) var downloadSpeed: Double = 0
-    @Published private(set) var uploadSpeed: Double = 0
     @Published private(set) var transferringData = false
     @Published private(set) var waitingForConnection = false
 
@@ -790,8 +787,6 @@ final class TransferManager: ObservableObject {
         streamCount = transfers.filter { $0.isActive && $0.isStream }.count
         let running = transfers.filter(\.isRunning)
         totalSpeed = running.reduce(0) { $0 + $1.speed }
-        downloadSpeed = running.filter { $0.kind == .download || $0.isStream }.reduce(0) { $0 + $1.speed }
-        uploadSpeed = running.filter { $0.kind == .upload }.reduce(0) { $0 + $1.speed }
         transferringData = running.contains { $0.kind == .download || $0.kind == .upload }
     }
 
