@@ -13,6 +13,8 @@ final class BrowserController: NSObject, ObservableObject {
     @Published private(set) var statusText = ""
     @Published private(set) var errorText: String?
     @Published private(set) var selectionCount = 0
+    /// Exactly one item is selected, and it's a folder.
+    @Published private(set) var isFolderSelected = false
     @Published private(set) var isLoading = false
 
     /// Text of the search field in the toolbar: filters the opened folders by name.
@@ -25,7 +27,8 @@ final class BrowserController: NSObject, ObservableObject {
     weak var searchField: NSSearchField?
 
     private var root = RemoteItem.makeRoot()
-    private var hidePatterns = NameFilter.activePatterns
+    private var hidden = HiddenItems.current
+    private var showsHidden = HiddenItems.isShowing
     private var query: String { searchText.trimmingCharacters(in: .whitespaces) }
     private var matchCount = 0
     /// While true, expand/collapse done by the app (search, restoring) isn't recorded as the user's choice.
@@ -33,7 +36,7 @@ final class BrowserController: NSObject, ObservableObject {
     private var loadingCount = 0 { didSet { isLoading = loadingCount > 0 } }
     private var contextItems: [RemoteItem] = []
     private var namesEditable = true
-    private var showsSharedDots = UserDefaults.standard.bool(forKey: PrefKey.showSharedDots)
+    private var showsLinkSymbols = UserDefaults.standard.bool(forKey: PrefKey.showLinkSymbols)
 
     private enum Column {
         static let name = NSUserInterfaceItemIdentifier("name")
@@ -53,15 +56,16 @@ final class BrowserController: NSObject, ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if !self.searchEnabled && self.isSearching { self.endSearch() }
-                let patterns = NameFilter.activePatterns
-                if patterns != self.hidePatterns {
-                    self.hidePatterns = patterns
+                let hidden = HiddenItems.current, showsHidden = HiddenItems.isShowing
+                if hidden != self.hidden || showsHidden != self.showsHidden {
+                    self.hidden = hidden
+                    self.showsHidden = showsHidden
                     self.applyFilters()
                 }
                 if self.namesEditable == self.readOnly { self.updateNameEditing() }
-                let dots = UserDefaults.standard.bool(forKey: PrefKey.showSharedDots)
-                if dots != self.showsSharedDots {
-                    self.showsSharedDots = dots
+                let symbols = UserDefaults.standard.bool(forKey: PrefKey.showLinkSymbols)
+                if symbols != self.showsLinkSymbols {
+                    self.showsLinkSymbols = symbols
                     self.updateSharedMarks()
                 }
             }
@@ -252,6 +256,10 @@ final class BrowserController: NSObject, ObservableObject {
 
     // MARK: - Filtering (hidden names + search)
 
+    private func isHidden(_ item: RemoteItem) -> Bool {
+        hidden.contains(name: item.name, path: item.path, isDir: item.isDir)
+    }
+
     /// Recomputes which children are shown. A folder is shown if its name matches the search,
     /// or if something inside it (among loaded folders) matches. Everything inside a matching folder is shown.
     private func computeShown(_ item: RemoteItem, showAll: Bool) {
@@ -261,7 +269,7 @@ final class BrowserController: NSObject, ObservableObject {
         }
         let q = query
         var out: [RemoteItem] = []
-        for c in kids where !NameFilter.matches(c.name, hidePatterns) {
+        for c in kids where showsHidden || !isHidden(c) {
             let nameMatches = !q.isEmpty && c.name.localizedStandardContains(q)
             if nameMatches { matchCount += 1 }
             let visible = q.isEmpty || showAll || nameMatches
@@ -442,6 +450,14 @@ final class BrowserController: NSObject, ObservableObject {
         updateStatus()
     }
 
+    func expandSelectedFolder() {
+        if isFolderSelected, let folder = selectedItems.first { expandTree(folder) }
+    }
+
+    func collapseSelectedFolder() {
+        if isFolderSelected, let folder = selectedItems.first { collapseTree(folder) }
+    }
+
     // MARK: - Search
 
     var searchEnabled: Bool { UserDefaults.standard.bool(forKey: PrefKey.searchEnabled) }
@@ -564,6 +580,7 @@ final class BrowserController: NSObject, ObservableObject {
     private func updateStatus() {
         let sel = selectedItems
         selectionCount = sel.count
+        isFolderSelected = sel.count == 1 && sel[0].isDir
         guard app.isConnected else { statusText = ""; return }
         if !query.isEmpty && sel.isEmpty {
             statusText = "\(matchCount) match\(matchCount == 1 ? "" : "es") for “\(query)” in opened folders"
@@ -681,22 +698,28 @@ final class BrowserController: NSObject, ObservableObject {
 
     // MARK: - Public links (Synology Drive)
 
-    /// What the red dot shows: nil for no dot (not shared, or the dots are hidden in the View menu).
+    /// What the link symbol shows: nil for none (not shared, or hidden in the View menu).
     private func sharedMark(_ item: RemoteItem) -> Bool? {
-        showsSharedDots ? SynologySharing.shared.sharedState(of: item.path) : nil
+        showsLinkSymbols ? SynologySharing.shared.sharedState(of: item.path) : nil
     }
 
-    /// The shared items or the View menu's option changed: shows or hides the red dots.
+    /// The shared items or the View menu's option changed: shows or hides the link symbols.
     func updateSharedMarks() {
         let col = outlineView.column(withIdentifier: Column.name)
         guard col >= 0 else { return }
         outlineView.enumerateAvailableRowViews { rowView, row in
             if let cell = rowView.view(atColumn: col) as? NameCellView, let item = self.outlineView.item(atRow: row) as? RemoteItem {
-                cell.setShared(self.sharedMark(item))
+                cell.setShared(self.sharedMark(item), target: self, action: #selector(self.linkSymbolClicked(_:)))
             }
         }
     }
 
+    @objc private func linkSymbolClicked(_ sender: NSButton) {
+        let row = outlineView.row(for: sender)
+        if row >= 0, let item = outlineView.item(atRow: row) as? RemoteItem { copyPublicLink(item) }
+    }
+
+    /// Copies the link as it is on the NAS right now, and shows a checkmark in the list.
     private func copyPublicLink(_ item: RemoteItem) {
         let sharing = SynologySharing.shared
         Task {
@@ -706,6 +729,10 @@ final class BrowserController: NSObject, ObservableObject {
                     throw DSMError.message("It no longer has a public link. To make a new one, choose “Share…”.")
                 }
                 copyToPasteboard(link.url)
+                let row = outlineView.row(forItem: item), col = outlineView.column(withIdentifier: Column.name)
+                if row >= 0, col >= 0 {
+                    (outlineView.view(atColumn: col, row: row, makeIfNecessary: false) as? NameCellView)?.showCopied()
+                }
                 // Not silently if the link wouldn't work for others.
                 if Self.isPrivate(link), await present(linkAlert(link, name: item.name, isNew: false, copied: true)) == .alertThirdButtonReturn {
                     try await stopSharing(link, item, drivePath)
@@ -988,7 +1015,8 @@ final class BrowserController: NSObject, ObservableObject {
         let srcDir = RemotePath.parent(path), dstDir = RemotePath.parent(dest)
         TransferManager.shared.startJob(kind: copy ? .copy : .move, name: RemotePath.name(path), isFolder: isDir,
                                      source: RemotePath.display(path), destination: RemotePath.display(dest),
-                                     method: method, params: params) { [weak self] _, _ in
+                                     method: method, params: params) { [weak self] ok, _ in
+            if ok && isDir && !copy { HiddenItems.moved(path, to: dest) }
             self?.refresh(path: srcDir)
             if dstDir != srcDir { self?.refresh(path: dstDir) }
         }
@@ -1021,6 +1049,7 @@ final class BrowserController: NSObject, ObservableObject {
                 do {
                     if item.isDir {
                         try await client.call("operations/purge", ["fs": RemotePath.rootFs, "remote": item.path])
+                        HiddenItems.deleted(item.path)
                     } else {
                         try await client.call("operations/deletefile", ["fs": RemotePath.rootFs, "remote": item.path])
                     }
@@ -1179,6 +1208,8 @@ final class BrowserController: NSObject, ObservableObject {
     @objc private func menuCopyPath(_ sender: Any?) { if let i = contextItems.first { copyPath(i) } }
     @objc private func menuCopyPublicLink(_ sender: Any?) { if let i = contextItems.first { copyPublicLink(i) } }
     @objc private func menuShareLink(_ sender: Any?) { if let i = contextItems.first { sharePublicLink(i) } }
+    @objc private func menuHide(_ sender: Any?) { HiddenItems.setHidden(true, contextItems.map(\.path)) }
+    @objc private func menuUnhide(_ sender: Any?) { HiddenItems.setHidden(false, contextItems.map(\.path)) }
     @objc private func menuNewFolder(_ sender: Any?) {
         if let i = contextItems.first {
             outlineView.selectRowIndexes([outlineView.row(forItem: i)], byExtendingSelection: false)
@@ -1190,17 +1221,8 @@ final class BrowserController: NSObject, ObservableObject {
         if contextItems.count == 1, let i = contextItems.first { folder = i.isDir ? i : (i.parent ?? root) } else { folder = root }
         chooseAndUpload(into: folder)
     }
-    @objc private func menuRefresh(_ sender: Any?) { refreshAll() }
     @objc private func menuOpenInFavorite(_ sender: Any?) { openInFavoriteApp(contextItems) }
     @objc private func menuOpenWithDefault(_ sender: Any?) { openWithDefaultApp(contextItems) }
-    @objc private func menuCollapseFolder(_ sender: Any?) {
-        if let folder = contextItems.first(where: \.isDir) { collapseTree(folder) }
-    }
-    @objc private func menuCollapseAll(_ sender: Any?) { collapseTree(nil) }
-    @objc private func menuExpandFolder(_ sender: Any?) {
-        if let folder = contextItems.first(where: \.isDir) { expandTree(folder) }
-    }
-    @objc private func menuExpandAll(_ sender: Any?) { expandTree(nil) }
 }
 
 // MARK: - NSMenuDelegate
@@ -1235,13 +1257,6 @@ extension BrowserController: NSMenuDelegate {
             add("Download", #selector(menuDownload(_:)), symbol: "arrow.down.circle")
             add("Download To…", #selector(menuDownloadTo(_:)), symbol: "folder")
             menu.addItem(.separator())
-            if contextItems.count == 1, let folder = contextItems.first, folder.isDir {
-                add("Expand “\(folder.name)” and Subfolders", #selector(menuExpandFolder(_:)),
-                    symbol: "arrow.up.left.and.arrow.down.right")
-                add("Collapse “\(folder.name)” and Subfolders", #selector(menuCollapseFolder(_:)),
-                    symbol: "arrow.down.right.and.arrow.up.left")
-                menu.addItem(.separator())
-            }
             if contextItems.count == 1 {
                 add("Copy Local Link", #selector(menuCopyPath(_:)), symbol: "link")
                 if SynologySharing.shared.sharedState(of: contextItems[0].path) == true {
@@ -1253,16 +1268,20 @@ extension BrowserController: NSMenuDelegate {
                 menu.addItem(.separator())
                 add("Rename", #selector(menuRename(_:)), symbol: "pencil", enabled: !readOnly)
             }
+            if contextItems.allSatisfy(\.isDir) {
+                let folders = contextItems.count == 1 ? "Folder" : "\(contextItems.count) Folders"
+                if contextItems.allSatisfy({ hidden.folders.contains($0.path) }) {
+                    add("Unhide \(folders)", #selector(menuUnhide(_:)), symbol: "eye")
+                } else {
+                    add("Hide \(folders)", #selector(menuHide(_:)), symbol: "eye.slash")
+                }
+            }
             add(contextItems.count == 1 ? "Delete…" : "Delete \(contextItems.count) Items…",
                 #selector(menuDelete(_:)), symbol: "trash", enabled: !readOnly)
             menu.addItem(.separator())
         }
         add("New Folder", #selector(menuNewFolder(_:)), symbol: "folder.badge.plus", enabled: !readOnly)
         add("Upload Files…", #selector(menuUpload(_:)), symbol: "arrow.up.circle")
-        menu.addItem(.separator())
-        add("Refresh", #selector(menuRefresh(_:)), symbol: "arrow.clockwise")
-        add("Expand All Folders", #selector(menuExpandAll(_:)), symbol: "arrow.up.left.and.arrow.down.right")
-        add("Collapse All Folders", #selector(menuCollapseAll(_:)), symbol: "arrow.down.right.and.arrow.up.left")
     }
 }
 
@@ -1359,12 +1378,13 @@ extension BrowserController: NSOutlineViewDelegate {
         guard let item = item as? RemoteItem, let id = tableColumn?.identifier else { return nil }
         let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? makeCell(id)
         let tf = cell.textField!
+        cell.alphaValue = showsHidden && isHidden(item) ? 0.45 : 1
         switch id {
         case Column.name:
             tf.stringValue = item.name
             setEditable(tf)
             cell.imageView?.image = FileTypeInfo.icon(name: item.name, isDir: item.isDir)
-            (cell as? NameCellView)?.setShared(sharedMark(item))
+            (cell as? NameCellView)?.setShared(sharedMark(item), target: self, action: #selector(linkSymbolClicked(_:)))
         case Column.date:
             tf.stringValue = item.modTime.map { Fmt.date.string(from: $0) } ?? "--"
         case Column.size:

@@ -64,33 +64,70 @@ final class RemoteFilePromiseProvider: NSFilePromiseProvider {
     }
 }
 
-/// A name in the list, with a red dot at the end if the item is shared in Synology Drive.
+/// A name in the list. If the item has a public link, there's a link symbol at the end that copies it.
 final class NameCellView: NSTableCellView {
-    /// Makes room for the dot.
+    /// Makes room for the symbol.
     var nameTrailing: NSLayoutConstraint?
-    private var dot: NSImageView?
+    private var symbol: NSButton?
+    private var state: Bool?
+    private var copies = 0
 
-    /// `state`: nil = not shared, true = has a public link, false = shared with certain people only.
-    func setShared(_ state: Bool?) {
-        nameTrailing?.constant = state == nil ? -2 : -16
-        dot?.isHidden = state == nil
-        guard let state else { return }
-        let dot = dot ?? makeDot()
-        dot.toolTip = state ? "Shared with a public link" : "Shared in Synology Drive"
-        dot.setAccessibilityLabel(dot.toolTip)
+    /// `state`: nil = not shared, true = has a public link, false = shared with certain people only
+    /// (another symbol, which can't be clicked).
+    func setShared(_ state: Bool?, target: AnyObject, action: Selector) {
+        self.state = state
+        nameTrailing?.constant = state == nil ? -2 : -26
+        symbol?.isHidden = state == nil
+        guard state != nil else { return }
+        let b = symbol ?? makeSymbol()
+        b.target = target
+        b.action = action
+        showState()
     }
 
-    private func makeDot() -> NSImageView {
-        let v = NSImageView()
-        v.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Shared")?
-            .withSymbolConfiguration(.init(pointSize: 7, weight: .regular))
-        v.contentTintColor = .systemRed
-        v.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(v)
-        NSLayoutConstraint.activate([v.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-                                     v.centerYAnchor.constraint(equalTo: centerYAnchor)])
-        dot = v
-        return v
+    /// A checkmark for a moment: the link was copied.
+    func showCopied() {
+        guard state == true, let symbol else { return }
+        copies += 1
+        let n = copies
+        set(symbol, "checkmark", "Copied")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            if let self, self.copies == n { self.showState() }
+        }
+    }
+
+    private func showState() {
+        guard let state, let symbol else { return }
+        copies += 1                      // a checkmark still showing is over
+        symbol.isEnabled = state
+        if state {
+            set(symbol, "link", "Copy the public link")
+        } else {
+            set(symbol, "person.2.fill", "Shared with certain people in Synology Drive")
+        }
+    }
+
+    private func set(_ button: NSButton, _ image: String, _ text: String) {
+        button.image = NSImage(systemSymbolName: image, accessibilityDescription: text)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+        button.toolTip = text
+        button.setAccessibilityLabel(text)
+    }
+
+    private func makeSymbol() -> NSButton {
+        let b = NSButton()
+        b.isBordered = false
+        b.imagePosition = .imageOnly
+        b.contentTintColor = .systemRed
+        b.refusesFirstResponder = true
+        b.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(b)
+        NSLayoutConstraint.activate([b.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+                                     b.centerYAnchor.constraint(equalTo: centerYAnchor),
+                                     b.widthAnchor.constraint(equalToConstant: 20),
+                                     b.heightAnchor.constraint(equalTo: heightAnchor)])
+        symbol = b
+        return b
     }
 }
 

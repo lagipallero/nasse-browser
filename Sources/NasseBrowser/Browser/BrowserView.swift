@@ -458,7 +458,8 @@ struct BrowserCommands: Commands {
     @ObservedObject var app = AppModel.shared
     @AppStorage(PrefKey.searchEnabled) var searchEnabled = true
     @AppStorage(PrefKey.readOnly) var readOnly = false
-    @AppStorage(PrefKey.showSharedDots) var showSharedDots = true
+    @AppStorage(PrefKey.showLinkSymbols) var showLinkSymbols = true
+    @AppStorage(PrefKey.showHidden) var showHidden = false
     @Environment(\.openWindow) var openWindow
 
     var body: some Commands {
@@ -493,20 +494,28 @@ struct BrowserCommands: Commands {
             Button("Deep Search…") { openWindow(id: "search") }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(!app.isConnected || !searchEnabled)
+            Divider()
+            Button("Expand Selected Folder and Subfolders") { browser.expandSelectedFolder() }
+                .disabled(!app.isConnected || !browser.isFolderSelected)
+            Button("Collapse Selected Folder and Subfolders") { browser.collapseSelectedFolder() }
+                .disabled(!app.isConnected || !browser.isFolderSelected)
             Button("Expand All Folders") { browser.expandTree(nil) }
                 .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
                 .disabled(!app.isConnected)
             Button("Collapse All Folders") { browser.collapseTree(nil) }
                 .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
                 .disabled(!app.isConnected)
+            Divider()
             Button("Refresh") { browser.refreshAll() }
                 .keyboardShortcut("r")
                 .disabled(!app.isConnected)
             Divider()
+            Toggle("Show Hidden Items", isOn: $showHidden)
+                .keyboardShortcut(".", modifiers: [.command, .shift])      // as in Finder
             if sharing.isSynology {
-                Toggle("Show Red Dots on Shared Items", isOn: $showSharedDots)
-                Divider()
+                Toggle("Show Link Symbols on Shared Items", isOn: $showLinkSymbols)
             }
+            Divider()
         }
     }
 }

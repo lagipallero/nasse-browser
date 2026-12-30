@@ -22,8 +22,8 @@ final class SynologySharing: ObservableObject {
         return false
     }
 
-    /// What is shared in Synology Drive, by Drive path; true if it has a public link. Shown as red
-    /// dots in the browser.
+    /// What is shared in Synology Drive, by Drive path; true if it has a public link. Shown as link
+    /// symbols in the browser.
     @Published private(set) var sharedItems: [String: Bool] = [:] {
         didSet { if sharedItems != oldValue { BrowserController.shared.updateSharedMarks() } }
     }
@@ -292,7 +292,7 @@ final class SynologySharing: ObservableObject {
         refreshSharedItems()
     }
 
-    // MARK: Shared items (the red dots)
+    // MARK: Shared items (the link symbols)
 
     private static let sharedInterval: TimeInterval = 10
 

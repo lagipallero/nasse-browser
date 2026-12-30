@@ -47,10 +47,14 @@ is downloaded automatically. If something doesn't work, see the [Linux guide](li
 
 Open **Settings**, enter your server's address, username and password, and click **Save**.
 
-To share a file or folder from a Synology NAS, right-click it and choose **Share…**. The NAS needs the
-Synology Drive Server package, and the shared folder must be a team folder in the Synology Drive Admin Console. A red dot
-marks what is shared (hide the dots with **View → Show Red Dots on Shared Items**). Links use your VPN server's address; if your NAS has another public address, or you don't use a
-VPN, enter it in **Settings → Sharing**. You can also turn Synology Drive off there.
+To share a file or folder from a Synology NAS, right-click it and choose **Share…**. The NAS needs the Synology Drive
+Server package, and the shared folder must be a team folder in the Synology Drive Admin Console. A link symbol marks what
+is shared; click it to copy the public link. (To hide the symbols, turn off **View → Show Link Symbols on Shared Items**.)
+Links use your VPN server's address; if your NAS has another public address, or you don't use a VPN, enter it in
+**Settings → Sharing**. You can also turn Synology Drive off there.
+
+On macOS, you can hide folders you don't need: right-click one and choose **Hide Folder**. To see hidden items again, choose
+**View → Show Hidden Items** (⇧⌘.). Nothing changes on the server.
 
 To use a VPN, choose your `.ovpn` file in **Settings → VPN**, click **Set Up VPN Helper…** once, and turn on
 **Connect to a VPN before connecting to the server**. On macOS, first install OpenVPN with [Homebrew](https://brew.sh):

@@ -82,6 +82,8 @@ enum PrefKey {
     static let autoRemoveCompleted = "autoRemoveCompleted"
     static let hideEnabled = "hideFilteredItems"
     static let hidePatterns = "hidePatterns"
+    static let hiddenFolders = "hiddenFolders"      // paths of folders hidden with the context menu
+    static let showHidden = "showHiddenItems"      // View menu: show everything that is hidden
     static let hideMoves = "hideMoveOperations"
     static let searchEnabled = "searchEnabled"
     static let readOnly = "readOnlyMode"
@@ -101,7 +103,7 @@ enum PrefKey {
     static let dsmUseServerLogin = "dsmUseServerLogin"     // DSM login = the server's username/password
     static let dsmUsername = "dsmUsername"
     static let driveEnabled = "synologyDriveEnabled"       // public links with Synology Drive
-    static let showSharedDots = "showSharedDots"           // red dots on what is shared in Synology Drive
+    static let showLinkSymbols = "showSharedDots"          // link symbols on what is shared in Synology Drive
     static let lanAddress = "dsmAddress"                   // reaches Synology Drive; "" = the server's address with DSM's port
     static let dsmAddress = "dsmWebAddress"                // DSM in a web browser; "" = the LAN address with DSM's port
     static let publicAddress = "dsmPublicAddress"          // put in public links; "" = the VPN server's address
@@ -113,6 +115,7 @@ enum PrefKey {
             autoRemoveCompleted: false,
             hideEnabled: true,
             hidePatterns: NameFilter.defaultPatterns,
+            showHidden: false,
             hideMoves: false,
             searchEnabled: true,
             readOnly: false,
@@ -126,7 +129,7 @@ enum PrefKey {
             vpnUseServerLogin: false,
             dsmUseServerLogin: true,
             driveEnabled: true,
-            showSharedDots: true,
+            showLinkSymbols: true,
         ])
     }
 }

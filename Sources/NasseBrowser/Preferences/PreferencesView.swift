@@ -365,7 +365,7 @@ struct BrowserPreferences: View {
             }
 
             PrefSection(title: "Hidden items",
-                        footer: "Comma-separated patterns: * matches any text, ? one character. The default “.*, #*” hides names that start with a dot or a hashtag, such as .DS_Store or #recycle. Add “@*” to hide Synology’s @eaDir folders. Hidden items are only hidden from view; they still move, upload and download with their folders.") {
+                        footer: "Comma-separated patterns: * matches any text, ? one character. The default “.*, #*” hides names that start with a dot or a hashtag, such as .DS_Store or #recycle. Add “@*” to hide Synology’s @eaDir folders. To hide any other folder, right-click it in the browser. View → Show Hidden Items (⇧⌘.) shows everything that is hidden. Hidden items are only hidden from view; they still move, upload and download with their folders.") {
                 Toggle("Hide files and folders matching:", isOn: $hideEnabled)
                 TextField("Name patterns", text: $patterns, prompt: Text(NameFilter.defaultPatterns))
                     .labelsHidden()
@@ -639,7 +639,7 @@ struct SharingPreferences: View {
     var body: some View {
         PrefPage {
             PrefSection(title: "Synology Drive",
-                        footer: "Share public links to files and folders on a Synology NAS. A red dot in the browser marks what is shared (you can hide the dots in the View menu).") {
+                        footer: "Share public links to files and folders on a Synology NAS. In the browser, a link symbol marks what is shared; click it to copy the public link. (You can hide the symbols in the View menu.)") {
                 Toggle("Use Synology Drive", isOn: $enabled)
                     .onChange(of: enabled) { sharing.refresh() }
             }

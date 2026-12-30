@@ -52,7 +52,7 @@ final class DeepSearch: ObservableObject {
 
         isRunning = true
         let started = Date()
-        let hidden = NameFilter.activePatterns
+        let hidden = HiddenItems.active
         let matcher = NameMatcher(q)
 
         task = Task { [weak self] in
@@ -88,8 +88,9 @@ final class DeepSearch: ObservableObject {
                         self.unreadableFolders += 1
                         continue
                     }
-                    for e in entries where !NameFilter.matches(e.name, hidden) {
+                    for e in entries {
                         let path = RemotePath.join(dir, e.name)
+                        if hidden.contains(name: e.name, path: path, isDir: e.isDir) { continue }
                         if e.isDir { pending.append(path) }
                         if matcher.matches(e.name) {
                             buffer.append(SearchResult(path: path, name: e.name, isDir: e.isDir,
@@ -245,7 +246,7 @@ struct DeepSearchView: View {
         } else if !search.query.isEmpty {
             s = "Stopped · \(found) in \(folders)"
         } else {
-            s = "Searches every folder on the server. Hidden names (Settings → Browser) are skipped."
+            s = "Searches every folder on the server. Hidden items are skipped, unless they’re shown (View → Show Hidden Items)."
         }
         if search.unreadableFolders > 0 { s += " · \(search.unreadableFolders) folders couldn’t be read" }
         return s

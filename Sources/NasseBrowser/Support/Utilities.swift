@@ -354,8 +354,8 @@ enum OpenWith {
 enum NameFilter {
     static let defaultPatterns = ".*, #*"
 
-    /// The active hide patterns from preferences, or [] when hiding is off.
-    static var activePatterns: [String] {
+    /// The hide patterns from preferences, or [] when hiding by name is off.
+    static var patterns: [String] {
         guard UserDefaults.standard.bool(forKey: PrefKey.hideEnabled) else { return [] }
         return (UserDefaults.standard.string(forKey: PrefKey.hidePatterns) ?? defaultPatterns)
             .split(separator: ",")
@@ -365,5 +365,40 @@ enum NameFilter {
 
     static func matches(_ name: String, _ patterns: [String]) -> Bool {
         patterns.contains { fnmatch($0, name, FNM_CASEFOLD) == 0 }
+    }
+}
+
+/// What is hidden from view: names that match the patterns in Settings, and folders hidden with
+/// the context menu. Nothing changes on the server.
+struct HiddenItems: Equatable, Sendable {
+    var patterns: [String] = []
+    var folders: Set<String> = []
+
+    static var current: HiddenItems { HiddenItems(patterns: NameFilter.patterns, folders: savedFolders) }
+    /// Nothing while hidden items are shown (View menu).
+    static var active: HiddenItems { isShowing ? HiddenItems() : current }
+    static var isShowing: Bool { UserDefaults.standard.bool(forKey: PrefKey.showHidden) }
+
+    func contains(name: String, path: String, isDir: Bool) -> Bool {
+        (isDir && folders.contains(path)) || NameFilter.matches(name, patterns)
+    }
+
+    private(set) static var savedFolders: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: PrefKey.hiddenFolders) ?? []) }
+        set { if newValue != savedFolders { UserDefaults.standard.set(newValue.sorted(), forKey: PrefKey.hiddenFolders) } }
+    }
+
+    static func setHidden(_ hidden: Bool, _ paths: [String]) {
+        if hidden { savedFolders.formUnion(paths) } else { savedFolders.subtract(paths) }
+    }
+
+    /// A folder was renamed or moved in the app: it stays hidden, and so do the folders in it.
+    static func moved(_ path: String, to dest: String) {
+        savedFolders = Set(savedFolders.map { RemotePath.isWithin($0, path) ? dest + $0.dropFirst(path.count) : $0 })
+    }
+
+    /// A folder was deleted in the app: a new one with the same name isn't hidden.
+    static func deleted(_ path: String) {
+        savedFolders = savedFolders.filter { !RemotePath.isWithin($0, path) }
     }
 }
