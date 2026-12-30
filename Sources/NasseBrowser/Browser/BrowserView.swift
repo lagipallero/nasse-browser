@@ -454,9 +454,11 @@ struct ToolbarSearchField: NSViewRepresentable {
 
 struct BrowserCommands: Commands {
     @ObservedObject var browser = BrowserController.shared
+    @ObservedObject var sharing = SynologySharing.shared
     @ObservedObject var app = AppModel.shared
     @AppStorage(PrefKey.searchEnabled) var searchEnabled = true
     @AppStorage(PrefKey.readOnly) var readOnly = false
+    @AppStorage(PrefKey.showSharedDots) var showSharedDots = true
     @Environment(\.openWindow) var openWindow
 
     var body: some Commands {
@@ -474,6 +476,10 @@ struct BrowserCommands: Commands {
             Button("Download To…") { browser.downloadSelectionTo() }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
                 .disabled(!app.isConnected || !browser.hasSelection)
+            if sharing.isSynology {
+                Button("Share…") { browser.shareSelection() }
+                    .disabled(!app.isConnected || browser.selectionCount != 1)
+            }
             Divider()
             Button("Rename") { browser.beginRename() }
                 .disabled(!app.isConnected || browser.selectionCount != 1 || readOnly)
@@ -497,6 +503,10 @@ struct BrowserCommands: Commands {
                 .keyboardShortcut("r")
                 .disabled(!app.isConnected)
             Divider()
+            if sharing.isSynology {
+                Toggle("Show Red Dots on Shared Items", isOn: $showSharedDots)
+                Divider()
+            }
         }
     }
 }

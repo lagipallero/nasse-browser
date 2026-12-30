@@ -15,7 +15,9 @@ final class PreferencesModel: ObservableObject {
     @Published var password = ""
     @Published var vpnPassword = ""
     @Published var vpnKeyPassword = ""
+    @Published var dsmPassword = ""
     private var savedPassword = ""
+    private var savedDSMPassword = ""
     private var savedVPNPassword = ""
     private var savedVPNKeyPassword = ""
     private(set) var loaded = false
@@ -29,6 +31,8 @@ final class PreferencesModel: ObservableObject {
         vpnKeyPassword = Keychain.readSecret(account: "vpn-key-password")
         savedVPNPassword = vpnPassword
         savedVPNKeyPassword = vpnKeyPassword
+        dsmPassword = Keychain.readSecret(account: "dsm-password")
+        savedDSMPassword = dsmPassword
         loaded = true
     }
 
@@ -39,7 +43,8 @@ final class PreferencesModel: ObservableObject {
     }
 
     var isDirty: Bool {
-        loaded && (serverChanged || vpnPassword != savedVPNPassword || vpnKeyPassword != savedVPNKeyPassword)
+        loaded && (serverChanged || vpnPassword != savedVPNPassword || vpnKeyPassword != savedVPNKeyPassword
+                   || dsmPassword != savedDSMPassword)
     }
 
     /// False while changed server settings can't be saved yet (no address).
@@ -53,10 +58,19 @@ final class PreferencesModel: ObservableObject {
         savedVPNKeyPassword = vpnKeyPassword
     }
 
+    func saveDSMPassword() {
+        guard loaded, dsmPassword != savedDSMPassword else { return }
+        Keychain.saveSecret(dsmPassword, account: "dsm-password")
+        savedDSMPassword = dsmPassword
+        SynologySharing.shared.reset()         // log in with the new one
+        SynologySharing.shared.refresh()
+    }
+
     /// Saves everything. Only a change to the server settings reconnects (the app does that by itself).
     func save() {
         guard loaded else { return }
         saveVPNSecrets()
+        saveDSMPassword()
         if serverChanged {
             app.save(draft, password: password)
             savedPassword = password
@@ -74,6 +88,8 @@ struct PreferencesView: View {
                 .tabItem { Label("Server", systemImage: "externaldrive.connected.to.line.below") }
             VPNPreferences()
                 .tabItem { Label("VPN", systemImage: "lock.shield") }
+            SharingPreferences()
+                .tabItem { Label("Sharing", systemImage: "person.crop.circle.badge.plus") }
             BrowserPreferences()
                 .tabItem { Label("Browser", systemImage: "list.bullet.indent") }
             TransferPreferences()
@@ -289,7 +305,6 @@ struct ServerPreferences: View {
             PrefSection(title: "Security",
                         footer: "Turn on if your server uses HTTPS with its own certificate. Only do this on a network you trust.") {
                 Toggle("Allow self-signed certificates", isOn: $model.draft.allowSelfSigned)
-                    .disabled(draft.scheme != "https")
             }
         }
     }
@@ -602,6 +617,139 @@ struct VPNPreferences: View {
     private func show(_ text: String, error: Bool) {
         message = text
         messageIsError = error
+    }
+}
+
+// MARK: - Sharing (Synology Drive)
+
+struct SharingPreferences: View {
+    @ObservedObject private var sharing = SynologySharing.shared
+    @ObservedObject private var app = AppModel.shared
+    @AppStorage(PrefKey.dsmUseServerLogin) private var useServerLogin = true
+    @AppStorage(PrefKey.dsmUsername) private var username = ""
+    @AppStorage(PrefKey.driveEnabled) private var enabled = true
+    @AppStorage(PrefKey.publicAddress) private var publicAddress = ""
+    @AppStorage(PrefKey.lanAddress) private var lanAddress = ""
+    @AppStorage(PrefKey.dsmAddress) private var dsmAddress = ""
+    @EnvironmentObject private var model: PreferencesModel
+    @State private var message: String?
+    @State private var messageIsError = false
+    @State private var busy = false
+
+    var body: some View {
+        PrefPage {
+            PrefSection(title: "Synology Drive",
+                        footer: "Share public links to files and folders on a Synology NAS. A red dot in the browser marks what is shared (you can hide the dots in the View menu).") {
+                Toggle("Use Synology Drive", isOn: $enabled)
+                    .onChange(of: enabled) { sharing.refresh() }
+            }
+
+            if enabled {
+                PrefSection(title: "DSM login", footer: loginFooter) {
+                    Toggle("Log in to DSM automatically with the server’s username and password", isOn: $useServerLogin)
+                    if !useServerLogin {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                            GridRow {
+                                fieldLabel("Username")
+                                TextField("Username", text: $username).labelsHidden()
+                            }
+                            GridRow {
+                                fieldLabel("Password")
+                                SecureField("Password", text: $model.dsmPassword, prompt: Text("stored in your Keychain")).labelsHidden()
+                                    .onSubmit { model.saveDSMPassword() }
+                            }
+                        }
+                    }
+                }
+
+                PrefSection(title: "Addresses",
+                            footer: "The public address is put in the links you share, so it must open Synology Drive from the internet. The LAN address is where nasse-browser itself reaches Synology Drive. The DSM address opens in your web browser when something needs to be set up in DSM.") {
+                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                        GridRow {
+                            fieldLabel("Public address")
+                            TextField("Public address", text: $publicAddress,
+                                      prompt: Text(sharing.defaultPublicAddress ?? "e.g. https://nas.example.com")).labelsHidden()
+                        }
+                        GridRow {
+                            fieldLabel("LAN address")
+                            TextField("LAN address", text: $lanAddress,
+                                      prompt: Text(sharing.defaultLANURL?.absoluteString ?? "https://192.168.1.20:5001")).labelsHidden()
+                                .onSubmit { sharing.refresh() }
+                                .help("Empty: the server address, with DSM’s usual port (5000 for HTTP, 5001 for HTTPS)")
+                        }
+                        GridRow {
+                            fieldLabel("DSM address")
+                            TextField("DSM address", text: $dsmAddress,
+                                      prompt: Text(sharing.defaultDSMURL?.absoluteString ?? "https://192.168.1.20:5001")).labelsHidden()
+                                .help("Empty: the LAN address, with DSM’s usual port")
+                        }
+                    }
+                }
+
+                PrefSection(title: "Status") {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(statusText).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if busy { ProgressView().controlSize(.small) }
+                        Button("Test") { test() }
+                            .help("Logs in to DSM and checks that Synology Drive is available")
+                            .disabled(busy || !app.isConnected)
+                    }
+                    if let problem = sharing.sharedItemsProblem, message == nil {
+                        Text("Can’t show what is shared: \(problem)").font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let message {
+                        Text(message).font(.callout)
+                            .foregroundStyle(messageIsError ? Color.red : Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            model.saveDSMPassword()
+            sharing.refresh()
+        }
+    }
+
+    private var loginFooter: String {
+        let base = "nasse-browser logs in to DSM, the Synology system, by itself to share links and to see what is shared."
+        guard useServerLogin else { return base }
+        let user = app.settings.username
+        return base + (user.isEmpty ? " No server username is set yet (Settings → Server)." : " It logs in as “\(user)”.")
+    }
+
+    private var statusText: String {
+        guard app.isConnected else { return "Not connected to the server" }
+        switch sharing.status {
+        case .unknown, .checking: return "Checking whether the server is a Synology NAS…"
+        case .synology(drive: true): return "Synology NAS with Synology Drive. To share, right-click a file or folder and choose “Share…”."
+        case .synology(drive: false): return "Synology NAS, but Synology Drive Server isn’t installed or running (DSM → Package Center)."
+        case .notSynology: return "The server isn’t a Synology NAS, so public links aren’t available."
+        case .unreachable: return "DSM doesn’t answer at \(sharing.lanURL?.absoluteString ?? "its address"). If the server is a Synology NAS, check the LAN address. Checking again automatically…"
+        }
+    }
+
+    private func test() {
+        model.saveDSMPassword()
+        busy = true
+        message = nil
+        Task {
+            do {
+                try await sharing.test()
+                message = "✔ Logged in to DSM as “\(sharing.username)”. Synology Drive is available."
+                messageIsError = false
+            } catch is CancellationError {
+                // The 2-factor code prompt was cancelled.
+            } catch {
+                message = AppModel.describe(error)
+                messageIsError = true
+            }
+            busy = false
+        }
     }
 }
 

@@ -64,6 +64,36 @@ final class RemoteFilePromiseProvider: NSFilePromiseProvider {
     }
 }
 
+/// A name in the list, with a red dot at the end if the item is shared in Synology Drive.
+final class NameCellView: NSTableCellView {
+    /// Makes room for the dot.
+    var nameTrailing: NSLayoutConstraint?
+    private var dot: NSImageView?
+
+    /// `state`: nil = not shared, true = has a public link, false = shared with certain people only.
+    func setShared(_ state: Bool?) {
+        nameTrailing?.constant = state == nil ? -2 : -16
+        dot?.isHidden = state == nil
+        guard let state else { return }
+        let dot = dot ?? makeDot()
+        dot.toolTip = state ? "Shared with a public link" : "Shared in Synology Drive"
+        dot.setAccessibilityLabel(dot.toolTip)
+    }
+
+    private func makeDot() -> NSImageView {
+        let v = NSImageView()
+        v.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Shared")?
+            .withSymbolConfiguration(.init(pointSize: 7, weight: .regular))
+        v.contentTintColor = .systemRed
+        v.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(v)
+        NSLayoutConstraint.activate([v.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+                                     v.centerYAnchor.constraint(equalTo: centerYAnchor)])
+        dot = v
+        return v
+    }
+}
+
 /// Outline view with Finder-like keyboard handling.
 final class RemoteOutlineView: NSOutlineView {
     weak var controller: BrowserController?

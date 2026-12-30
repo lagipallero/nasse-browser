@@ -33,6 +33,7 @@ final class BrowserController: NSObject, ObservableObject {
     private var loadingCount = 0 { didSet { isLoading = loadingCount > 0 } }
     private var contextItems: [RemoteItem] = []
     private var namesEditable = true
+    private var showsSharedDots = UserDefaults.standard.bool(forKey: PrefKey.showSharedDots)
 
     private enum Column {
         static let name = NSUserInterfaceItemIdentifier("name")
@@ -58,6 +59,11 @@ final class BrowserController: NSObject, ObservableObject {
                     self.applyFilters()
                 }
                 if self.namesEditable == self.readOnly { self.updateNameEditing() }
+                let dots = UserDefaults.standard.bool(forKey: PrefKey.showSharedDots)
+                if dots != self.showsSharedDots {
+                    self.showsSharedDots = dots
+                    self.updateSharedMarks()
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: .nasseConnectionRestored, object: nil, queue: .main) { [weak self] _ in
@@ -178,6 +184,7 @@ final class BrowserController: NSObject, ObservableObject {
             item.children = kids
             if item.isRoot { errorText = nil }
             childrenChanged(of: item)
+            SynologySharing.shared.refreshSharedItems()
             return true
         } catch {
             guard token == item.loadToken else { return false }
@@ -669,9 +676,142 @@ final class BrowserController: NSObject, ObservableObject {
         let encoded = item.path.split(separator: "/").map {
             String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
         }.joined(separator: "/")
-        let url = app.settings.url + "/" + encoded
+        copyToPasteboard(app.settings.url + "/" + encoded)
+    }
+
+    // MARK: - Public links (Synology Drive)
+
+    /// What the red dot shows: nil for no dot (not shared, or the dots are hidden in the View menu).
+    private func sharedMark(_ item: RemoteItem) -> Bool? {
+        showsSharedDots ? SynologySharing.shared.sharedState(of: item.path) : nil
+    }
+
+    /// The shared items or the View menu's option changed: shows or hides the red dots.
+    func updateSharedMarks() {
+        let col = outlineView.column(withIdentifier: Column.name)
+        guard col >= 0 else { return }
+        outlineView.enumerateAvailableRowViews { rowView, row in
+            if let cell = rowView.view(atColumn: col) as? NameCellView, let item = self.outlineView.item(atRow: row) as? RemoteItem {
+                cell.setShared(self.sharedMark(item))
+            }
+        }
+    }
+
+    private func copyPublicLink(_ item: RemoteItem) {
+        let sharing = SynologySharing.shared
+        Task {
+            do {
+                let drivePath = try sharing.drivePath(for: item.path)
+                guard let link = try await whileLoading({ try await sharing.existingLink(drivePath) }) else {
+                    throw DSMError.message("It no longer has a public link. To make a new one, choose “Share…”.")
+                }
+                copyToPasteboard(link.url)
+                // Not silently if the link wouldn't work for others.
+                if Self.isPrivate(link), await present(linkAlert(link, name: item.name, isNew: false, copied: true)) == .alertThirdButtonReturn {
+                    try await stopSharing(link, item, drivePath)
+                }
+            } catch is CancellationError {
+                // The 2-factor code prompt was cancelled.
+            } catch {
+                showShareError("Could not copy the public link to “\(item.name)”", error)
+            }
+        }
+    }
+
+    private func stopSharing(_ link: DriveLink, _ item: RemoteItem, _ drivePath: String) async throws {
+        let path = RemotePath.display(item.path)
+        try await whileLoading { try await SynologySharing.shared.removeLink(link, drivePath) }
+        AppLog.shared.add(.info, .app, "Removed the public link to \(path)")
+    }
+
+    private static func isPrivate(_ link: DriveLink) -> Bool {
+        URLComponents(string: link.url)?.host.map(SynologyAddress.isPrivate(host:)) ?? false
+    }
+
+    /// If the item has to be set up in DSM first, the message has a button that opens DSM.
+    private func showShareError(_ title: String, _ error: Error) {
+        let dsm = (error as? DSMError)?.unknownItem == true ? SynologySharing.shared.dsmURL : nil
+        showError(title, error, open: dsm.map { ("Open DSM in Browser", $0) })
+    }
+
+    func shareSelection() {
+        guard selectedItems.count == 1, let item = selectedItems.first else { return }
+        sharePublicLink(item)
+    }
+
+    /// Shows the item's public link, making one first (after confirming) if it has none.
+    /// Works in read-only mode too: the files themselves don't change.
+    private func sharePublicLink(_ item: RemoteItem) {
+        let sharing = SynologySharing.shared
+        let name = item.name, path = RemotePath.display(item.path), isDir = item.isDir
+        Task {
+            do {
+                let drivePath = try sharing.drivePath(for: item.path)
+                var link = try await whileLoading { try await sharing.existingLink(drivePath) }
+                let isNew = link == nil
+                if isNew {
+                    let ask = NSAlert()
+                    ask.messageText = "Share “\(name)” with a public link?"
+                    ask.informativeText = "Anyone who has the link can view and download \(isDir ? "everything in this folder" : "this file"), without logging in. You can stop sharing at any time."
+                    ask.addButton(withTitle: "Create Link")
+                    ask.addButton(withTitle: "Cancel")
+                    guard await present(ask) == .alertFirstButtonReturn else { return }
+                    link = try await whileLoading { try await sharing.createLink(drivePath) }
+                    AppLog.shared.add(.info, .app, "Created a public link to \(path)")
+                }
+                guard let link else { return }
+                if isNew { copyToPasteboard(link.url) }
+
+                switch await present(linkAlert(link, name: name, isNew: isNew)) {
+                case .alertFirstButtonReturn:
+                    copyToPasteboard(link.url)
+                case .alertThirdButtonReturn:
+                    try await stopSharing(link, item, drivePath)
+                default: break
+                }
+            } catch is CancellationError {
+                // The 2-factor code prompt was cancelled.
+            } catch {
+                showShareError("Could not share “\(name)”", error)
+            }
+        }
+    }
+
+    private func linkAlert(_ link: DriveLink, name: String, isNew: Bool, copied: Bool = false) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = isNew ? "“\(name)” is now shared" : "“\(name)” is shared with a public link"
+        var info = [isNew || copied ? "The link has been copied." : nil,
+                    ["editor", "organizer"].contains(link.role) ? "Anyone who has the link can also edit it." : nil,
+                    link.hasPassword ? "The link is protected with a password." : nil,
+                    link.expires.map { "The link \($0 < Date() ? "expired" : "expires"): \(Fmt.date.string(from: $0))." }]
+            .compactMap { $0 }.joined(separator: " ")
+        if Self.isPrivate(link) {
+            alert.alertStyle = .warning
+            info += (info.isEmpty ? "" : "\n\n") + "This link only works in your own network or VPN, because it uses the server’s private address. Set the public address of your NAS in Settings → Sharing."
+        }
+        alert.informativeText = info
+        let field = NSTextField(string: link.url)
+        field.isEditable = false
+        field.isSelectable = true
+        field.lineBreakMode = .byTruncatingMiddle
+        field.usesSingleLineMode = true
+        field.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Copy Link")
+        alert.addButton(withTitle: "Done").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: "Stop Sharing").hasDestructiveAction = true
+        return alert
+    }
+
+    private func whileLoading<T>(_ work: () async throws -> T) async throws -> T {
+        loadingCount += 1
+        defer { loadingCount -= 1 }
+        return try await work()
+    }
+
+    private func copyToPasteboard(_ text: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url, forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     // MARK: - Opening files
@@ -1014,13 +1154,20 @@ final class BrowserController: NSObject, ObservableObject {
         return alert.runModal()
     }
 
-    private func showError(_ title: String, _ error: Error) {
+    /// `open`: a button that opens a web page.
+    private func showError(_ title: String, _ error: Error, open: (title: String, url: URL)? = nil) {
         AppLog.shared.add(.error, .app, "\(title): \(error.localizedDescription)")
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = AppModel.describe(error)
-        Task { _ = await present(alert) }
+        if let open {
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: open.title)
+        }
+        Task {
+            if await present(alert) == .alertSecondButtonReturn, let open { NSWorkspace.shared.open(open.url) }
+        }
     }
 
     // MARK: - Context menu actions
@@ -1030,6 +1177,8 @@ final class BrowserController: NSObject, ObservableObject {
     @objc private func menuDelete(_ sender: Any?) { delete(topLevel(contextItems)) }
     @objc private func menuRename(_ sender: Any?) { if let i = contextItems.first { beginRename(i) } }
     @objc private func menuCopyPath(_ sender: Any?) { if let i = contextItems.first { copyPath(i) } }
+    @objc private func menuCopyPublicLink(_ sender: Any?) { if let i = contextItems.first { copyPublicLink(i) } }
+    @objc private func menuShareLink(_ sender: Any?) { if let i = contextItems.first { sharePublicLink(i) } }
     @objc private func menuNewFolder(_ sender: Any?) {
         if let i = contextItems.first {
             outlineView.selectRowIndexes([outlineView.row(forItem: i)], byExtendingSelection: false)
@@ -1095,7 +1244,13 @@ extension BrowserController: NSMenuDelegate {
             }
             if contextItems.count == 1 {
                 add("Rename", #selector(menuRename(_:)), symbol: "pencil", enabled: !readOnly)
-                add("Copy Server Address", #selector(menuCopyPath(_:)), symbol: "link")
+                add("Copy Local Link", #selector(menuCopyPath(_:)), symbol: "link")
+                if SynologySharing.shared.sharedState(of: contextItems[0].path) == true {
+                    add("Copy Public Link", #selector(menuCopyPublicLink(_:)), symbol: "globe")
+                }
+                if SynologySharing.shared.isSynology {
+                    add("Share…", #selector(menuShareLink(_:)), symbol: "person.crop.circle.badge.plus")
+                }
             }
             add(contextItems.count == 1 ? "Delete…" : "Delete \(contextItems.count) Items…",
                 #selector(menuDelete(_:)), symbol: "trash", enabled: !readOnly)
@@ -1208,6 +1363,7 @@ extension BrowserController: NSOutlineViewDelegate {
             tf.stringValue = item.name
             setEditable(tf)
             cell.imageView?.image = FileTypeInfo.icon(name: item.name, isDir: item.isDir)
+            (cell as? NameCellView)?.setShared(sharedMark(item))
         case Column.date:
             tf.stringValue = item.modTime.map { Fmt.date.string(from: $0) } ?? "--"
         case Column.size:
@@ -1221,7 +1377,7 @@ extension BrowserController: NSOutlineViewDelegate {
     }
 
     private func makeCell(_ id: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-        let cell = NSTableCellView()
+        let cell = id == Column.name ? NameCellView() : NSTableCellView()
         cell.identifier = id
         let tf = NSTextField(labelWithString: "")
         tf.translatesAutoresizingMaskIntoConstraints = false
@@ -1250,10 +1406,9 @@ extension BrowserController: NSOutlineViewDelegate {
             tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2).isActive = true
             if id == Column.size { tf.alignment = .right }
         }
-        NSLayoutConstraint.activate([
-            tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2),
-            tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-        ])
+        let trailing = tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2)
+        NSLayoutConstraint.activate([trailing, tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor)])
+        (cell as? NameCellView)?.nameTrailing = trailing
         return cell
     }
 

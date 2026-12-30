@@ -13,6 +13,7 @@ Built on [rclone](https://rclone.org).
 - **Search** the opened folders as you type, or the whole server with Deep Search.
 - **Resume transfers** automatically when a lost connection comes back.
 - **Read-only mode** protects the files on the server: you can only add new ones, after confirming.
+- **Share public links** to files and folders with Synology Drive (macOS only, needs a Synology NAS).
 - **OpenVPN:** connect a VPN automatically before the server, if you need one.
 
 Passwords are stored in the macOS Keychain or your Linux desktop's keyring, if it has one.
@@ -45,6 +46,11 @@ is downloaded automatically. If something doesn't work, see the [Linux guide](li
 ## Get started
 
 Open **Settings**, enter your server's address, username and password, and click **Save**.
+
+To share a file or folder from a Synology NAS, right-click it and choose **Share…**. The NAS needs the
+Synology Drive Server package, and the shared folder must be a team folder in the Synology Drive Admin Console. A red dot
+marks what is shared (hide the dots with **View → Show Red Dots on Shared Items**). Links use your VPN server's address; if your NAS has another public address, or you don't use a
+VPN, enter it in **Settings → Sharing**. You can also turn Synology Drive off there.
 
 To use a VPN, choose your `.ovpn` file in **Settings → VPN**, click **Set Up VPN Helper…** once, and turn on
 **Connect to a VPN before connecting to the server**. On macOS, first install OpenVPN with [Homebrew](https://brew.sh):

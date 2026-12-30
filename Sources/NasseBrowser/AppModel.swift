@@ -98,6 +98,13 @@ enum PrefKey {
     static let vpnRemotes = "vpnRemotes"
     static let vpnDisconnectOnQuit = "vpnDisconnectOnQuit"
     static let vpnUseServerLogin = "vpnUseServerLogin"     // VPN login = the server's username/password
+    static let dsmUseServerLogin = "dsmUseServerLogin"     // DSM login = the server's username/password
+    static let dsmUsername = "dsmUsername"
+    static let driveEnabled = "synologyDriveEnabled"       // public links with Synology Drive
+    static let showSharedDots = "showSharedDots"           // red dots on what is shared in Synology Drive
+    static let lanAddress = "dsmAddress"                   // reaches Synology Drive; "" = the server's address with DSM's port
+    static let dsmAddress = "dsmWebAddress"                // DSM in a web browser; "" = the LAN address with DSM's port
+    static let publicAddress = "dsmPublicAddress"          // put in public links; "" = the VPN server's address
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -117,6 +124,9 @@ enum PrefKey {
             vpnMode: "always",
             vpnDisconnectOnQuit: true,
             vpnUseServerLogin: false,
+            dsmUseServerLogin: true,
+            driveEnabled: true,
+            showSharedDots: true,
         ])
     }
 }
@@ -203,6 +213,7 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(data, forKey: PrefKey.server)
         }
         Keychain.savePassword(password)
+        SynologySharing.shared.reset()           // checked again once connected
         Task { await connect(password: password) }
     }
 
@@ -220,6 +231,7 @@ final class AppModel: ObservableObject {
         daemon.stop()
         VPNManager.shared.disconnect()
         connection = .disconnected
+        SynologySharing.shared.reset()
         serverBusy = false
         latencyMs = nil
         AppLog.shared.add(.info, .app, "Disconnected from \(settings.url) (and the VPN), as asked. Not reconnecting until you connect again.")
@@ -318,6 +330,7 @@ final class AppModel: ObservableObject {
                               + "\(settings.url) in \(Int(Date().timeIntervalSince(connectStart) * 1000)) ms (rclone \(rcloneVersion), server answered in \(latencyMs ?? 0) ms)")
             refusedAttempts = 0
             startHealthMonitor()
+            SynologySharing.shared.refresh()
         } catch {
             guard attempt == connectAttempt else { return }
             // The app always keeps trying by itself. Network trouble is retried every 10 s; anything
