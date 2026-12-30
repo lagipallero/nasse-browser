@@ -1243,7 +1243,6 @@ extension BrowserController: NSMenuDelegate {
                 menu.addItem(.separator())
             }
             if contextItems.count == 1 {
-                add("Rename", #selector(menuRename(_:)), symbol: "pencil", enabled: !readOnly)
                 add("Copy Local Link", #selector(menuCopyPath(_:)), symbol: "link")
                 if SynologySharing.shared.sharedState(of: contextItems[0].path) == true {
                     add("Copy Public Link", #selector(menuCopyPublicLink(_:)), symbol: "globe")
@@ -1251,6 +1250,8 @@ extension BrowserController: NSMenuDelegate {
                 if SynologySharing.shared.isSynology {
                     add("Share…", #selector(menuShareLink(_:)), symbol: "person.crop.circle.badge.plus")
                 }
+                menu.addItem(.separator())
+                add("Rename", #selector(menuRename(_:)), symbol: "pencil", enabled: !readOnly)
             }
             add(contextItems.count == 1 ? "Delete…" : "Delete \(contextItems.count) Items…",
                 #selector(menuDelete(_:)), symbol: "trash", enabled: !readOnly)
