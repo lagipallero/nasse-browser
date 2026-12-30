@@ -33,6 +33,12 @@ Requires macOS 14 or later, on Apple Silicon or Intel.
 Later versions install themselves: choose **nasse-browser → Check for Updates…**. (Versions up to 1.4 don't have this yet:
 replace the app by hand once.)
 
+**To use a VPN**, the app also needs its VPN helper, which requires OpenVPN from [Homebrew](https://brew.sh). (Without a VPN,
+you can skip this.)
+
+1. Install Homebrew if you don't have it, and then OpenVPN: `brew install openvpn`
+2. In nasse-browser, go to **Settings → VPN** and click **Set Up VPN Helper…**. macOS asks for an administrator's password once.
+
 ### Linux
 
 Requires Python 3.9 or later. In the folder you downloaded the file to, run:
@@ -60,5 +66,5 @@ On macOS, you can hide folders you don't need: right-click one and choose **Hide
 **View → Show Hidden Items** (⇧⌘.). Nothing changes on the server.
 
 To use a VPN, choose your `.ovpn` file in **Settings → VPN**, click **Set Up VPN Helper…** once, and turn on
-**Connect to a VPN before connecting to the server**. On macOS, first install OpenVPN with [Homebrew](https://brew.sh):
-`brew install openvpn`.
+**Connect to a VPN before connecting to the server**. On macOS, the helper needs OpenVPN from Homebrew: see
+[Install](#macos).
