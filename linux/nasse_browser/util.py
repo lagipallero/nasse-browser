@@ -5,6 +5,8 @@ import fnmatch
 import os
 import re
 import sys
+import threading
+import unicodedata
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -75,6 +77,81 @@ def run_async(fn, on_done=None, on_error=None) -> None:
     _pool.submit(task)
 
 
+def run_thread(fn, on_done=None, on_error=None) -> None:
+    """Like run_async, but in a thread of its own that never holds up quitting. For work that can take
+    minutes, or that waits for a server that may not answer."""
+
+    def task():
+        try:
+            result = fn()
+        except Exception as e:  # noqa: BLE001 - handed to the caller
+            if on_error is not None:
+                on_main(lambda err=e: on_error(err))
+            return
+        if on_done is not None:
+            on_main(lambda: on_done(result))
+
+    threading.Thread(target=task, daemon=True, name="nasse-work").start()
+
+
+class Cancel:
+    """Tells background work to stop. Work started with a child stops with its parent."""
+
+    def __init__(self, parent: "Cancel | None" = None) -> None:
+        self._event = threading.Event()
+        self._children: list[Cancel] = []
+        if parent is not None:
+            parent._children.append(self)
+            if parent.is_set():
+                self.set()
+
+    def set(self) -> None:
+        self._event.set()
+        for c in list(self._children):
+            c.set()
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def wait(self, seconds: float) -> bool:
+        return self._event.wait(seconds)
+
+
+def in_parallel(items, count: int, work, handle, stop) -> None:
+    """Runs work(item) for each item, `count` at a time, and handle(item, result) here as they finish.
+    No more are started once stop() is true."""
+    import queue
+    results: queue.Queue = queue.Queue()
+    left = iter(items)
+    running = 0
+
+    def start() -> bool:
+        if stop():
+            return False
+        item = next(left, None)
+        if item is None:
+            return False
+
+        def run():
+            try:
+                results.put((item, work(item), None))
+            except Exception as e:  # noqa: BLE001 - raised again below
+                results.put((item, None, e))
+
+        threading.Thread(target=run, daemon=True, name="nasse-parallel").start()
+        return True
+
+    for _ in range(count):
+        running += start()
+    while running:
+        item, result, error = results.get()
+        running -= 1
+        if error is not None:
+            raise error
+        handle(item, result)
+        running += start()
+
+
 def with_port(url: str, port: int) -> str:
     """The same http://host:port/… URL with another port."""
     scheme, rest = url.split("://", 1)
@@ -122,6 +199,22 @@ def fmt_duration_fixed(seconds: float) -> str:
     if s < 3600:
         return f"{loc.toString(s / 60, 'f', 2)} min"
     return f"{loc.toString(s / 3600, 'f', 2)} h"
+
+
+def fmt_duration(seconds: float) -> str:
+    """For estimates: "12 s", "3 min 5 s", "1 h 20 min"."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60} s"
+    return f"{s // 3600} h {s % 3600 // 60} min"
+
+
+def fmt_count(n: int, what: str = "") -> str:
+    """"1,234", or "1,234 files" with `what` = "file"."""
+    number = QLocale().toString(n)
+    return f"{number} {what}{'' if n == 1 else 's'}" if what else number
 
 
 def fmt_date(d: datetime | None) -> str:
@@ -181,6 +274,12 @@ def rwithin(path: str, ancestor: str) -> bool:
     return ancestor == "" or path == ancestor or path.startswith(ancestor + "/")
 
 
+def nfc(s: str) -> str:
+    """"ä" can be stored as one character or as two (a + ¨), which look the same. Names are compared in
+    this form."""
+    return s if s.isascii() else unicodedata.normalize("NFC", s)
+
+
 def url_encode_path(path: str) -> str:
     return "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
 
@@ -199,7 +298,42 @@ def name_hidden(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(low, p.lower()) for p in patterns)
 
 
+class HiddenItems:
+    """What the browser and Deep Search leave out: names matching the patterns, and folders hidden with
+    the context menu."""
+
+    def __init__(self, patterns: list[str] = (), folders: set[str] = frozenset()) -> None:
+        self.patterns, self.folders = list(patterns), set(folders)
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, HiddenItems) and (self.patterns, self.folders) == (other.patterns, other.folders)
+
+    def contains(self, name: str, path: str, is_dir: bool) -> bool:
+        return (is_dir and path in self.folders) or (bool(self.patterns) and name_hidden(name, self.patterns))
+
+
 # ---------------------------------------------------------------- local files
+
+def tilde(p) -> str:
+    """"~/Downloads/x" for a path in the home folder."""
+    home, s = str(Path.home()), str(p)
+    return "~" + s[len(home):] if s == home or s.startswith(home + "/") else s
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Writes a file that only this user can read, all of it or nothing."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(temp, path)
+    except OSError:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 
 def unique_path(directory: Path, name: str) -> Path:
     """dir/name, or dir/name (2).ext … if it exists (like browsers do)."""

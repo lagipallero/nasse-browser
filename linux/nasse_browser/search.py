@@ -10,14 +10,15 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .icons import file_icon
+from .preview import Preview, PreviewFile
 from .rclone import RcError
 from .settings import Settings
-from .util import fmt_bytes, fmt_date, fmt_duration_fixed, name_hidden, on_main, parse_rfc3339, rdisplay, rfs, \
+from .util import fmt_bytes, fmt_date, fmt_duration_fixed, on_main, parse_rfc3339, rdisplay, rfs, \
     rjoin, rparent
 
 RESULT_LIMIT = 10_000
@@ -80,7 +81,7 @@ class DeepSearch(QObject):
         self.state_changed.emit()
         cancel = threading.Event()
         self._cancel = cancel
-        hidden = self.settings.hide_patterns()
+        hidden = self.settings.active_hidden()
         matches = name_matcher(q)
         started = time.monotonic()
 
@@ -107,9 +108,9 @@ class DeepSearch(QObject):
                             continue
                         for e in entries:
                             name = e.get("Name") or ""
-                            if not name or name_hidden(name, hidden):
-                                continue
                             path, is_dir = rjoin(directory, name), bool(e.get("IsDir"))
+                            if not name or hidden.contains(name, path, is_dir):
+                                continue
                             if is_dir:
                                 pending.append(path)
                             if matches(name):
@@ -181,9 +182,10 @@ class _SortItem(QTableWidgetItem):
 class DeepSearchWindow(QWidget):
     reveal = Signal(str, bool)  # path, activate the browser
 
-    def __init__(self, search: DeepSearch, settings: Settings) -> None:
+    def __init__(self, search: DeepSearch, settings: Settings, preview: Preview) -> None:
         super().__init__()
-        self.s, self.settings = search, settings
+        self.s, self.settings, self.preview = search, settings, preview
+        self._shown: dict[str, Result] = {}
         self.setWindowTitle("Deep Search — nasse-browser")
         self.resize(820, 500)
 
@@ -233,6 +235,7 @@ class DeepSearchWindow(QWidget):
         self.folders.toggled.connect(lambda on: (settings.set("deep_search_folders", on), self._rebuild()))
         self.files.toggled.connect(lambda on: (settings.set("deep_search_files", on), self._rebuild()))
         self.table.itemSelectionChanged.connect(self._selected)
+        self.table.installEventFilter(self)
         self.table.itemDoubleClicked.connect(lambda item: self._reveal_row(item.row(), True))
         search.results_added.connect(self._add_results)
         search.state_changed.connect(self._update_state)
@@ -269,6 +272,7 @@ class DeepSearchWindow(QWidget):
             return
         self.table.setSortingEnabled(False)
         for r in rows:
+            self._shown[r.path] = r
             i = self.table.rowCount()
             self.table.insertRow(i)
             name = _SortItem(r.name, r.name.casefold())
@@ -305,7 +309,7 @@ class DeepSearchWindow(QWidget):
         elif s.query:
             text = f"Stopped · {found} in {folders}"
         else:
-            text = "Searches every folder on the server. Hidden names (Settings → Browser) are skipped."
+            text = "Searches every folder on the server. Hidden items are skipped."
         if s.unreadable:
             text += f" · {s.unreadable} folders couldn’t be read"
         self.status.setText(text)
@@ -314,6 +318,21 @@ class DeepSearchWindow(QWidget):
         rows = self.table.selectionModel().selectedRows()
         if rows:
             self._reveal_row(rows[0].row(), False)
+            self.preview.selection_changed(self._preview_file(), self.table)
+
+    def _preview_file(self) -> PreviewFile | None:
+        rows = self.table.selectionModel().selectedRows()
+        item = self.table.item(rows[0].row(), 0) if rows else None
+        r = self._shown.get(item.data(Qt.UserRole)) if item else None
+        return PreviewFile(r.path, r.name, r.is_dir, r.size, r.mtime) if r else None
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.table and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Space \
+                and not event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier):
+            if not event.isAutoRepeat():
+                self.preview.toggle(self._preview_file(), self.table)
+            return True
+        return super().eventFilter(watched, event)
 
     def _reveal_row(self, row: int, activate: bool) -> None:
         item = self.table.item(row, 0)

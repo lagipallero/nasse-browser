@@ -1,4 +1,4 @@
-"""Settings dialog: Server, Browser and Transfers tabs (sized to their content, no scrolling)."""
+"""Settings dialog (the tabs are sized to their content, no scrolling)."""
 from __future__ import annotations
 
 import socket
@@ -10,8 +10,10 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFil
                                QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from .connection import CONNECTED, CONNECTING, DISCONNECTED, FAILED, NOT_CONFIGURED, Connection
+from .dsm import Stopped
 from .settings import VENDORS, ServerSettings, Settings, detect_player
-from .util import DEFAULT_HIDE_PATTERNS, run_async
+from .sharing import NOT_SYNOLOGY, SYNOLOGY, UNREACHABLE, SynologySharing
+from .util import DEFAULT_HIDE_PATTERNS, run_async, run_thread
 from .vpn import VPNError
 
 
@@ -28,16 +30,18 @@ def _note(text: str) -> QLabel:
 class SettingsDialog(QDialog):
     saved_and_connecting = Signal()
 
-    def __init__(self, conn: Connection, settings: Settings, parent=None) -> None:
+    def __init__(self, conn: Connection, settings: Settings, sharing: SynologySharing, parent=None) -> None:
         super().__init__(parent)
-        self.conn, self.settings = conn, settings
+        self.conn, self.settings, self.sharing = conn, settings, sharing
         self._saved_password: str | None = None    # the stored server password, once read
         self.setWindowTitle("Settings — nasse-browser")
         tabs = QTabWidget()
         tabs.addTab(self._server_tab(), "Server")
         tabs.addTab(self._vpn_tab(), "VPN")
         tabs.addTab(self._browser_tab(), "Browser")
+        tabs.addTab(self._sharing_tab(), "Sharing")
         tabs.addTab(self._transfers_tab(), "Transfers")
+        tabs.addTab(self._compare_tab(), "Compare && Verify")
         # Below the tabs, so it's there whichever tab is open: status, Revert and Save.
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -186,6 +190,7 @@ class SettingsDialog(QDialog):
                            self.conn.passwords.read_secret("vpn-key-password")),
                   lambda pw: (self.vpn_pass.setText(pw[0]), self.vpn_keypass.setText(pw[1])))
         self.vpn_user.setText(self.settings.get("vpn_username"))
+        self._load_sharing()
 
     def _preview(self) -> None:
         d = self._draft()
@@ -203,7 +208,8 @@ class SettingsDialog(QDialog):
         secrets = (self.vpn_pass.text(), self.vpn_keypass.text())
         run_async(lambda: (self.conn.passwords.save_secret("vpn-password", secrets[0]),
                            self.conn.passwords.save_secret("vpn-key-password", secrets[1])))
-        if self._server_changed():
+        self._save_sharing()
+        if self._server_changed() or self.settings.get("login_missing"):
             self.conn.save_and_connect(self._draft(), self.password.text())
             self.saved_and_connecting.emit()
         self.close()
@@ -211,7 +217,7 @@ class SettingsDialog(QDialog):
     def _disconnect_clicked(self) -> None:
         c = self.conn
         if c.state == DISCONNECTED:
-            c.connect()
+            c.connect_server()
             return
         n = c.active_transfers()
         if n and QMessageBox.question(
@@ -219,7 +225,7 @@ class SettingsDialog(QDialog):
                 f"Disconnecting stops {'it' if n == 1 else 'them'}.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
             return
-        c.disconnect()
+        c.disconnect_server()
 
     def _status(self, *_) -> None:
         c, vpn = self.conn, self.conn.vpn
@@ -261,7 +267,7 @@ class SettingsDialog(QDialog):
         a = QVBoxLayout(box)
         enabled = QCheckBox("Connect to a VPN before connecting to the server")
         enabled.setChecked(st.get("vpn_enabled"))
-        enabled.toggled.connect(lambda on: (st.set("vpn_enabled", on), None if on else vpn.disconnect()))
+        enabled.toggled.connect(lambda on: (st.set("vpn_enabled", on), None if on else vpn.disconnect_vpn()))
         self.vpn_file = QLabel(st.get("vpn_config_name") or "None chosen")
         choose = QPushButton("Choose .ovpn…")
         row = QHBoxLayout()
@@ -492,7 +498,7 @@ class SettingsDialog(QDialog):
 
         def finish():
             if not was_up and not vpn.enabled and vpn.is_up:
-                vpn.disconnect()        # only a test: the VPN is turned off
+                vpn.disconnect_vpn()        # only a test: the VPN is turned off
             self._vpn_testing = False
             self.vpn_connect.setText("Test")
             self._vpn_refresh()
@@ -577,6 +583,20 @@ class SettingsDialog(QDialog):
                           "typing in the file list (or press Ctrl+F) to jump to it; press Enter to Deep Search the whole "
                           "server. When it's off, the field is hidden and typing jumps to the first matching name instead."))
 
+        limit = QSpinBox()
+        limit.setRange(1, 1_000_000)
+        limit.setSingleStep(10)
+        limit.setSuffix(" MB")
+        limit.setValue(st.get("preview_limit_mb"))
+        limit.valueChanged.connect(lambda n: st.set("preview_limit_mb", n))
+        limit_row = QHBoxLayout()
+        limit_row.addWidget(QLabel("Preview files up to"))
+        limit_row.addWidget(limit)
+        limit_row.addStretch()
+        b.addLayout(limit_row)
+        b.addWidget(_note("Press Space on a file in the browser or in Deep Search to preview it. It’s downloaded to a "
+                          "temporary folder, which is emptied when you quit."))
+
         lay = QVBoxLayout(w)
         for box in (safety, opening, hidden, search):
             lay.addWidget(box)
@@ -589,6 +609,192 @@ class SettingsDialog(QDialog):
             self.player_cmd.setText(path)
             self.settings.set("player_command", path)
             self.player_radio.setChecked(True)
+
+    def _check(self, text: str, key: str) -> QCheckBox:
+        box = QCheckBox(text)
+        box.setChecked(self.settings.get(key))
+        box.toggled.connect(lambda on: self.settings.set(key, on))
+        return box
+
+    # ------------------------------------------------------------------ Sharing (Synology Drive)
+
+    def _sharing_tab(self) -> QWidget:
+        w = QWidget()
+        st = self.settings
+        drive = QGroupBox("Synology Drive")
+        a = QVBoxLayout(drive)
+        enabled = self._check("Use Synology Drive", "drive_enabled")
+        a.addWidget(enabled)
+        a.addWidget(_note("Share public links to files and folders on a Synology NAS. In the browser, a link symbol marks "
+                          "what is shared; click it to copy the public link. (You can hide the symbols in the View menu.)"))
+
+        login = QGroupBox("DSM login")
+        self.dsm_form = f = QFormLayout(login)
+        self.dsm_same = self._check("Log in to DSM automatically with the server’s username and password",
+                                    "dsm_use_server_login")
+        self.dsm_user, self.dsm_pass = QLineEdit(), QLineEdit()
+        self.dsm_pass.setEchoMode(QLineEdit.Password)
+        f.addRow(self.dsm_same)
+        f.addRow("Username", self.dsm_user)
+        f.addRow("Password", self.dsm_pass)
+        self.dsm_note = _note("nasse-browser logs in to DSM, the Synology system, by itself to share links and to see what is "
+                              "shared.")
+        f.addRow(self.dsm_note)
+
+        addresses = QGroupBox("Addresses")
+        g = QFormLayout(addresses)
+        self.dsm_addresses = {key: QLineEdit() for key in ("public_address", "lan_address", "dsm_address")}
+        g.addRow("Public address", self.dsm_addresses["public_address"])
+        g.addRow("LAN address", self.dsm_addresses["lan_address"])
+        g.addRow("DSM address", self.dsm_addresses["dsm_address"])
+        self.dsm_addresses["lan_address"].setToolTip(
+            "Empty: the server address, with DSM’s usual port (5000 for HTTP, 5001 for HTTPS)")
+        self.dsm_addresses["dsm_address"].setToolTip("Empty: the LAN address, with DSM’s usual port")
+        g.addRow(_note("The public address is put in the links you share, so it must open Synology Drive from the internet. "
+                       "The LAN address is where nasse-browser itself reaches Synology Drive. The DSM address opens in your "
+                       "web browser when something needs to be set up in DSM."))
+
+        status = QGroupBox("Status")
+        s = QHBoxLayout(status)
+        self.dsm_status = QLabel()
+        self.dsm_status.setWordWrap(True)
+        self.dsm_status.setMinimumHeight(self.dsm_status.fontMetrics().lineSpacing() * 4)
+        self.dsm_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.dsm_test = QPushButton("Test")
+        self.dsm_test.setToolTip("Logs in to DSM and checks that Synology Drive is available")
+        self.dsm_test.clicked.connect(self._test_dsm)
+        s.addWidget(self.dsm_status, 1)
+        s.addWidget(self.dsm_test)
+
+        self.dsm_boxes = (login, addresses, status)
+        self._dsm_testing, self._dsm_message = False, ""
+        lay = QVBoxLayout(w)
+        for b in (drive, *self.dsm_boxes):
+            lay.addWidget(b)
+        lay.addStretch()
+        for field in (self.dsm_user, *self.dsm_addresses.values()):
+            field.editingFinished.connect(self._save_sharing)
+        self.dsm_pass.editingFinished.connect(self._save_sharing)
+        self.sharing.changed.connect(self._show_sharing)
+        st.changed.connect(self._sharing_setting)
+        self.conn.state_changed.connect(self._show_sharing)
+        self._load_sharing()
+        self._show_sharing()
+        return w
+
+    def _load_sharing(self) -> None:
+        self._saved_dsm_pass: str | None = None
+        self.dsm_user.setText(self.settings.get("dsm_username"))
+        for key, field in self.dsm_addresses.items():
+            field.setText(self.settings.get(key))
+
+        def loaded(pw: str):
+            self._saved_dsm_pass = pw
+            if not self.dsm_pass.isModified():
+                self.dsm_pass.setText(pw)
+
+        self.dsm_pass.setModified(False)
+        run_async(lambda: self.conn.passwords.read_secret("dsm-password"), loaded)
+
+    def _save_sharing(self) -> None:
+        """Saves the text fields. A new login or address is tried at once."""
+        self.settings.set("dsm_username", self.dsm_user.text().strip())
+        for key, field in self.dsm_addresses.items():
+            self.settings.set(key, field.text().strip())
+        password = self.dsm_pass.text()
+        if self._saved_dsm_pass is not None and password != self._saved_dsm_pass:
+            self._saved_dsm_pass = password
+            run_async(lambda: self.conn.passwords.save_secret("dsm-password", password),
+                      lambda _: (self.sharing.reset(), self.sharing.refresh()))
+        else:
+            self.sharing.refresh_if_changed()
+
+    def _sharing_setting(self, key: str) -> None:
+        if key in ("drive_enabled", "dsm_use_server_login", "server"):
+            self._show_sharing()
+
+    def _show_sharing(self, *_) -> None:
+        sh, st = self.sharing, self.settings
+        for b in self.dsm_boxes:
+            b.setVisible(sh.enabled)
+        own = not st.get("dsm_use_server_login")
+        self.dsm_form.setRowVisible(self.dsm_user, own)
+        self.dsm_form.setRowVisible(self.dsm_pass, own)
+        user = st.server().username
+        self.dsm_note.setText("nasse-browser logs in to DSM, the Synology system, by itself to share links and to see what is "
+                              "shared." + ("" if own else f" It logs in as “{user}”." if user else
+                                           " No server username is set yet (Server tab)."))
+        self.dsm_addresses["public_address"].setPlaceholderText(sh.default_public_address or "e.g. https://nas.example.com")
+        self.dsm_addresses["lan_address"].setPlaceholderText(sh.default_lan_url or "https://192.168.1.20:5001")
+        self.dsm_addresses["dsm_address"].setPlaceholderText(sh.default_dsm_url or "https://192.168.1.20:5001")
+        if not self.conn.is_connected:
+            text = "Not connected to the server"
+        elif sh.status == SYNOLOGY:
+            text = "Synology NAS with Synology Drive. To share, right-click a file or folder and choose “Share…”." \
+                if sh.has_drive else \
+                "Synology NAS, but Synology Drive Server isn’t installed or running (DSM → Package Center)."
+        elif sh.status == NOT_SYNOLOGY:
+            text = "The server isn’t a Synology NAS, so public links aren’t available."
+        elif sh.status == UNREACHABLE:
+            text = f"DSM doesn’t answer at {sh.lan_url or 'its address'}. If the server is a Synology NAS, check the LAN " \
+                   "address. Checking again automatically…"
+        else:
+            text = "Checking whether the server is a Synology NAS…"
+        if self._dsm_message:
+            text += f"\n{self._dsm_message}"
+        elif sh.problem:
+            text += f"\nCan’t show what is shared: {sh.problem}"
+        self.dsm_status.setText(text)
+        self.dsm_test.setEnabled(self.conn.is_connected and not self._dsm_testing)
+        self.dsm_test.setText("Testing…" if self._dsm_testing else "Test")
+
+    def _test_dsm(self) -> None:
+        self._save_sharing()
+        self._dsm_testing, self._dsm_message = True, ""
+        self._show_sharing()
+        password = self.dsm_pass.text() if self._saved_dsm_pass is not None else None
+
+        def finish(message: str):
+            self._dsm_testing, self._dsm_message = False, message
+            self._show_sharing()
+
+        def start(_):
+            self.sharing.test(
+                lambda: finish(f"✔ Logged in to DSM as “{self.sharing.username}”. Synology Drive is available."),
+                # (No message if the question for the 2-factor code was cancelled.)
+                lambda e: finish("" if isinstance(e, Stopped) else f"✖ {e}"))
+
+        # (The password is in the keyring before the login reads it from there.)
+        run_thread(lambda: password is not None and self.conn.passwords.save_secret("dsm-password", password), start, start)
+
+    # ------------------------------------------------------------------ Compare & Verify
+
+    def _compare_tab(self) -> QWidget:
+        w = QWidget()
+        window = QGroupBox("Compare && Verify window")
+        a = QVBoxLayout(window)
+        a.addWidget(QLabel("Compare:"))
+        for text, key in (("File name", "compare_names"), ("Folder name", "compare_folder_names"), ("Size", "compare_sizes"),
+                          ("Contents (MD5)", "compare_contents"), ("Modified date", "compare_dates")):
+            a.addWidget(self._check(text, key))
+        a.addWidget(_note("The names are those of the file or folder you compare. What’s inside a folder is always matched by "
+                          "name. Different modified dates are shown, but don’t count as a difference: most servers set them "
+                          "when a file is uploaded."))
+        after = QGroupBox("After transfers")
+        b = QVBoxLayout(after)
+        b.addWidget(self._check("Check that all files were copied after copying a folder", "verify_folders"))
+        b.addWidget(self._check("Verify files with MD5 after every upload, download and copy", "verify_transfers"))
+        b.addWidget(_note(
+            "MD5: the NAS and this computer each calculate a checksum of the file, and nasse-browser compares them. This works "
+            "with a Synology NAS and needs the DSM login (Sharing tab); your DSM account needs access to File Station. Large "
+            "files take a while, as both have to read the whole file."))
+        b.addWidget(_note("After merging folders, the app always checks that every file is there. Moving or renaming on the "
+                          "server isn’t verified, and neither are previews and streams."))
+        lay = QVBoxLayout(w)
+        lay.addWidget(window)
+        lay.addWidget(after)
+        lay.addStretch()
+        return w
 
     # ------------------------------------------------------------------ Transfers
 
@@ -629,9 +835,9 @@ class SettingsDialog(QDialog):
         drag_out = QCheckBox("Dragging items out of the window downloads them to the download folder")
         drag_out.setChecked(st.get("drag_out_downloads"))
         drag_out.toggled.connect(lambda on: st.set("drag_out_downloads", on))
-        f.addRow("", auto_show)
-        f.addRow("", hide_moves)
-        f.addRow("", drag_out)
+        f.addRow(auto_show)
+        f.addRow(hide_moves)
+        f.addRow(drag_out)
 
         lay = QVBoxLayout(w)
         lay.addWidget(downloads)
@@ -641,6 +847,4 @@ class SettingsDialog(QDialog):
 
     def _parallel(self, n: int) -> None:
         self.settings.set("transfers", n)
-        client = self.conn.client
-        if client is not None:
-            run_async(lambda: client.call("options/set", {"main": {"Transfers": n}}, quiet=True))
+        self.conn.apply_transfer_settings()

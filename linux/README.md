@@ -36,11 +36,18 @@ To install the dependencies with your package manager:
 | Fedora | `sudo dnf install rclone` | `python3-pyside6` | `libsecret` | `xcb-util-cursor` |
 | Arch | `sudo pacman -S rclone` | `pyside6` | `libsecret` | `xcb-util-cursor` |
 
+Some distributions split Qt for Python into many packages. The app then also uses these if they're installed: QtPdf and
+QtPdfWidgets (previews of PDFs), QtMultimedia and QtMultimediaWidgets (previews of videos and music). On Debian, for example,
+they are `python3-pyside6.qtpdfwidgets` and `python3-pyside6.qtmultimediawidgets`. `./install.sh --venv` gets all of them.
+
 You don't need to install rclone yourself; the table is for people who prefer their package manager's version.
 
 To run it without installing: `python3 -m nasse_browser` in this folder (with PySide6 installed).
 
-To uninstall: `./uninstall.sh`. Add `--purge` to also remove settings, the log and the saved password.
+To uninstall: `./uninstall.sh`. Add `--purge` to also remove settings, the log and the saved passwords.
+
+To update: **Help → Check for Updates…** finds the newest version on GitHub, checks the download against the checksum that
+GitHub gives, and runs its `install.sh`. (This works if you installed the app with `install.sh`.)
 
 ## Features
 
@@ -49,7 +56,21 @@ The features match the Mac version:
 - **Browser:** a sortable tree (Name, Date Modified, Size, Kind) that loads folders as you open them.
   The status bar shows details of the selection. The toolbar's live status shows your username, the server's nickname
   and its response time, checked every 5 seconds. It turns red ("offline") when the NAS stops answering.
-  Click it for details and Reconnect.
+  Click it for details: the server and its free space, the VPN, and Synology Drive. **Reconnect** is in the toolbar.
+- **Preview:** Space shows the selected image, text, PDF, video or music file; the arrow keys go to the next one. The file is
+  downloaded to a temporary folder first, up to 100 MB (Settings → Browser).
+- **Hidden folders:** right-click → Hide Folder. **View → Show Hidden Items** (Ctrl+Shift+.) shows them again.
+- **Folder sizes:** right-click → Get Folder Size. The app remembers it and updates it after your transfers.
+- **Merge folders:** when a folder is already there, **Merge** copies only the missing files, and then checks that all of them
+  are there. Nothing is replaced or deleted.
+- **Verify:** after copying a folder, the app checks that every file is there. With a Synology NAS it can also compare MD5
+  checksums after each transfer (Settings → Compare & Verify; off by default).
+- **Compare & Verify…** (right-click): compares a file or folder with one on this computer, and copies what's missing or different,
+  one by one or all at once.
+- **Sharing** (Synology NAS with Synology Drive): right-click → Share… makes a public link. A link symbol marks what is shared;
+  click it to copy the link. 2-factor login works too (Settings → Sharing).
+- **Export and import settings** (Edit menu): in one file that the Mac version reads too. The `.ovpn` file and the passwords are only
+  included if you tick them, and are encrypted with a password.
 - **Drag & drop:**
   - Drag items onto a folder to move them on the server (hold Ctrl to copy).
   - Drag files or folders from your file manager (Files, Dolphin, Thunar, Nemo…) onto a folder in the list to
@@ -101,7 +122,7 @@ nasse-browser can connect an OpenVPN tunnel before the NAS (Settings → VPN):
 3. Turn on **Connect to a VPN before connecting to the NAS**: **Always**, or **Only when the NAS can't be
    reached without it**.
 
-The status menu in the toolbar shows separate VPN and NAS sections, with Connect/Disconnect VPN. A 🔒 shows
+The connection status (click it in the toolbar) shows separate VPN and NAS sections, with Connect/Disconnect VPN. A 🔒 shows
 while the VPN is up.
 
 **Security:** the helper refuses configs that would run scripts, load plugins or read or write files. It runs the
@@ -116,7 +137,7 @@ applied, so reach the NAS by IP address.
 |---|---|
 | Settings | `~/.config/nasse-browser/nasse-browser.conf` |
 | Password | your desktop keyring through `secret-tool` (GNOME Keyring, KWallet, KeePassXC…). Without `secret-tool`, `~/.config/nasse-browser/password`, readable only by you, which is how rclone itself stores passwords. |
-| Log | `~/.local/state/nasse-browser/` |
+| Log, folder sizes | `~/.local/state/nasse-browser/` |
 | Files opened with the default app | `~/.cache/nasse-browser/opened/` (removed after a day) |
 
 The app runs its own `rclone rcd` on 127.0.0.1 with random credentials and an in-memory config.
@@ -131,7 +152,8 @@ automatically even if the app crashes.
   Download To… (Ctrl+Shift+D). Pressing Esc while dragging outside the window also counts as a drop.
 - **Uploading through dialogs:** the upload dialog picks either files (Ctrl+U) or one folder (Ctrl+Shift+U).
   Dragging from the file manager can mix both.
-- **No space-bar preview:** on the Mac, Space previews the selected file.
+- **Exported settings** don't include the media player command, as importing a file shouldn't choose a program to run.
+- **Updates** are checked with GitHub's checksum. The Mac version also checks that the app is signed by its maker.
 - **Closing quits:** closing the browser window quits the app, as is usual on Linux. It asks first if transfers are running.
 
 ## Troubleshooting

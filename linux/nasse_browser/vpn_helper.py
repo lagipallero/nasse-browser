@@ -242,6 +242,48 @@ def prepare(text: str, base_dir: str) -> Prepared:
     return Prepared(prepared_text, needs_credentials, needs_key_password, removed, remotes, missing, name)
 
 
+def without_login(text: str) -> str:
+    """For sharing a config: without a login written into it. <auth-user-pass> becomes a prompt that the app
+    answers, and a proxy's login is left out."""
+    logins = ("auth-user-pass", "http-proxy-user-pass")
+    out = []
+    data_block = None
+    for raw in text.splitlines():
+        in_login = data_block in logins
+        tag = _block_tag(raw)
+        if tag:
+            name, closing = tag
+            if data_block:
+                if closing and name == data_block:
+                    data_block = None
+            elif not closing and name != "connection":
+                data_block = name
+                if name == "auth-user-pass":
+                    out.append("auth-user-pass")
+        if not in_login and data_block not in logins:
+            out.append(raw)
+    return "\n".join(out) + "\n"
+
+
+def is_self_contained(text: str) -> bool:
+    """False if the config names a certificate or key file instead of containing it."""
+    data_block = None
+    for raw in text.splitlines():
+        tag = _block_tag(raw)
+        if tag:
+            name, closing = tag
+            if data_block:
+                if closing and name == data_block:
+                    data_block = None
+            elif not closing and name != "connection":
+                data_block = name
+            continue
+        parsed = None if data_block else _parse(raw)
+        if parsed and parsed[0] in FILE_OPTIONS and parsed[1] and parsed[1][0] != "[inline]":
+            return False
+    return True
+
+
 # The same options that openvpn accepts as a check ("No server certificate verification method…").
 SERVER_CHECKS = {"verify-x509-name", "remote-cert-tls", "remote-cert-eku", "ns-cert-type", "peer-fingerprint"}
 

@@ -10,7 +10,7 @@ from PySide6.QtCore import (QAbstractItemModel, QCollator, QMimeData, QModelInde
 from . import applog
 from .icons import file_icon, kind
 from .rclone import RcError
-from .util import fmt_bytes, fmt_date, name_hidden, parse_rfc3339, rdisplay, rfs, rjoin, run_async
+from .util import HiddenItems, fmt_bytes, fmt_count, fmt_date, parse_rfc3339, rdisplay, rfs, rjoin, run_async
 
 MIME_REMOTE = "application/x-nasse-remote-items"
 COLUMNS = ["Name", "Date Modified", "Size", "Kind"]
@@ -41,12 +41,14 @@ class RemoteModel(QAbstractItemModel):
     load_failed = Signal(object, str)            # node, message
     loading_changed = Signal(bool)
 
-    def __init__(self, connection) -> None:
+    def __init__(self, connection, sizes) -> None:
         super().__init__()
         self.conn = connection
         self.root = Node("", "", True)
         self._loading = 0
         self.names_editable = True               # off in read-only mode
+        self.sizes = sizes
+        sizes.changed.connect(self.repaint)
 
     # ---------------------------------------------------------------- tree access
 
@@ -69,6 +71,23 @@ class RemoteModel(QAbstractItemModel):
         self.beginResetModel()
         self.root = Node("", "", True)
         self.endResetModel()
+
+    def known_size(self, n: Node) -> int:
+        """Of a folder, if it was calculated; else -1."""
+        if not n.is_dir:
+            return n.size
+        size = self.sizes.size(n.path)
+        return size.bytes if size else -1
+
+    def repaint(self) -> None:
+        """What a folder's size is, or how items are marked, changed: also sorts again."""
+        def walk(node: Node):
+            if node.children:
+                self.dataChanged.emit(self.createIndex(0, 0, node.children[0]),
+                                      self.createIndex(len(node.children) - 1, len(COLUMNS) - 1, node.children[-1]))
+                for c in node.children:
+                    walk(c)
+        walk(self.root)
 
     # ---------------------------------------------------------------- Qt model API
 
@@ -126,7 +145,10 @@ class RemoteModel(QAbstractItemModel):
             if col == DATE:
                 return fmt_date(n.mtime)
             if col == SIZE:
-                return "--" if n.is_dir else fmt_bytes(n.size)
+                if n.is_dir and self.sizes.is_calculating(n.path):
+                    return "Calculating…"
+                size = self.known_size(n)
+                return "--" if n.is_dir and size < 0 else fmt_bytes(size)
             return kind(n.name, n.is_dir)
         if role == Qt.EditRole and col == NAME:
             return n.name
@@ -136,6 +158,10 @@ class RemoteModel(QAbstractItemModel):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ToolTipRole and col == NAME:
             return rdisplay(n.path)
+        if role == Qt.ToolTipRole and col == SIZE and n.is_dir:
+            size = self.sizes.size(n.path)
+            return size and (f"{fmt_count(size.files, 'file')}, calculated {fmt_date(datetime.fromtimestamp(size.date))}"
+                             + (". Something changed since; it will be updated." if size.outdated else ""))
         return None
 
     def flags(self, index: QModelIndex):
@@ -333,7 +359,7 @@ class FilterProxy(QSortFilterProxyModel):
         self.setSourceModel(source)
         self.setRecursiveFilteringEnabled(True)   # parents of matches stay visible
         self.setDynamicSortFilter(True)
-        self.patterns: list[str] = []
+        self.hidden = HiddenItems()
         self.query = ""
         self.collator = QCollator()
         self.collator.setNumericMode(True)
@@ -348,9 +374,9 @@ class FilterProxy(QSortFilterProxyModel):
     def index_for(self, node: Node) -> QModelIndex:
         return self.mapFromSource(self.source().index_for(node))
 
-    def set_patterns(self, patterns: list[str]) -> None:
-        if patterns != self.patterns:
-            self.patterns = patterns
+    def set_hidden(self, hidden: HiddenItems) -> None:
+        if hidden != self.hidden:
+            self.hidden = hidden
             self.invalidateFilter()
 
     def set_query(self, query: str) -> None:
@@ -370,7 +396,7 @@ class FilterProxy(QSortFilterProxyModel):
         # Hidden names hide everything inside them too.
         cur = n
         while cur is not None and not cur.is_root:
-            if self.patterns and name_hidden(cur.name, self.patterns):
+            if self.hidden.contains(cur.name, cur.path, cur.is_dir):
                 return False
             cur = cur.parent
         if not self.query:
@@ -387,7 +413,8 @@ class FilterProxy(QSortFilterProxyModel):
         a, b = self.source().node(left), self.source().node(right)
         col = left.column()
         if col == SIZE:
-            r = (a.size > b.size) - (a.size < b.size)
+            sa, sb = self.source().known_size(a), self.source().known_size(b)
+            r = (sa > sb) - (sa < sb)
         elif col == DATE:
             ta = a.mtime.timestamp() if a.mtime else 0
             tb = b.mtime.timestamp() if b.mtime else 0

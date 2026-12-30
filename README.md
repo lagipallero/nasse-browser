@@ -9,21 +9,21 @@ Built on [rclone](https://rclone.org).
 - **Upload, download and move** files and folders by dragging them. You can also rename and delete items and create folders.
 - **Stream videos** to VLC or another player without downloading them first. The Transfers window shows each stream, and
   can end or reset it.
-- **Preview** files with the space bar, as in Finder (macOS only).
+- **Preview** files with the space bar, as in Finder.
 - **Search** the opened folders as you type, or the whole server with Deep Search.
 - **Resume transfers** automatically when a lost connection comes back.
-- **Check copied folders:** after copying a folder, the app makes sure that every file is there with the right size
-  (macOS only). You can turn this off in **Settings → Compare & Verify**.
-- **Verify transfers:** compare each copied file's MD5 checksum with the original (macOS only, needs a Synology NAS).
+- **Check copied folders:** after copying a folder, the app makes sure that every file is there with the right size.
+  You can turn this off in **Settings → Compare & Verify**.
+- **Verify transfers:** compare each copied file's MD5 checksum with the original (needs a Synology NAS).
   Turn it on in **Settings → Compare & Verify**.
-- **Compare & verify** a file or folder on the server with one on your Mac: names, sizes, dates and contents (macOS only). Comparing
+- **Compare & verify** a file or folder on the server with one on your computer: names, sizes, dates and contents. Comparing
   contents needs a Synology NAS. You can then copy single files either way, update a whole side, or sync both.
-- **Merge folders:** when you copy a folder to a place that already has it, on the server or on your Mac, you can add only
-  the missing files. The app then checks that every file is there (macOS only).
-- **Folder sizes:** right-click a folder to see its total size. The app keeps it on your Mac and updates it after your
-  transfers (macOS only).
+- **Merge folders:** when you copy a folder to a place that already has it, on the server or on your computer, you can add only
+  the missing files. The app then checks that every file is there.
+- **Folder sizes:** right-click a folder to see its total size. The app keeps it on your computer and updates it after your
+  transfers.
 - **Read-only mode** protects the files on the server: you can only add new ones, after confirming.
-- **Share public links** to files and folders with Synology Drive (macOS only, needs a Synology NAS).
+- **Share public links** to files and folders with Synology Drive (needs a Synology NAS).
 - **OpenVPN:** connect a VPN automatically before the server, if you need one.
 
 Passwords are stored in the macOS Keychain or your Linux desktop's keyring, if it has one.
@@ -60,12 +60,13 @@ cd nasse-browser-linux
 ```
 
 This installs the app for your user only, without root, and adds it to your applications menu. Anything else it needs
-is downloaded automatically. If something doesn't work, see the [Linux guide](linux/README.md).
+is downloaded automatically. Later versions install themselves: choose **Help → Check for Updates…**. (Versions up to 1.7 don't
+have this yet on Linux: install the new version by hand once.) If something doesn't work, see the [Linux guide](linux/README.md).
 
 ## Get started
 
-Open **Settings**, enter your server's address, username and password, and click **Save**. (The first time you open the app on
-macOS, it asks whether to import settings from a file instead.)
+Open **Settings**, enter your server's address, username and password, and click **Save**. (The first time you open the app,
+it asks whether to import settings from a file instead.)
 
 To share a file or folder from a Synology NAS, right-click it and choose **Share…**. The NAS needs the Synology Drive
 Server package, and the shared folder must be a team folder in the Synology Drive Admin Console. A link symbol marks what
@@ -73,10 +74,11 @@ is shared; click it to copy the public link. (To hide the symbols, turn off **Vi
 Links use your VPN server's address; if your NAS has another public address, or you don't use a VPN, enter it in
 **Settings → Sharing**. You can also turn Synology Drive off there.
 
-On macOS, you can hide folders you don't need: right-click one and choose **Hide Folder**. To see hidden items again, choose
-**View → Show Hidden Items** (⇧⌘.). Nothing changes on the server.
+You can hide folders you don't need: right-click one and choose **Hide Folder**. To see hidden items again, choose
+**View → Show Hidden Items** (⇧⌘., or Ctrl+Shift+. on Linux). Nothing changes on the server.
 
-On macOS, **nasse-browser → Export Settings…** saves the settings you choose in one file, for a backup or another Mac.
+**Export Settings…** (in the **nasse-browser** menu on macOS, **Edit** on Linux) saves the settings you choose in one file, for a
+backup or another computer. The Mac and Linux versions read each other's files.
 **Import Settings…** reads it. Your VPN settings with the `.ovpn` file, and your usernames and passwords, are only included if
 you tick them. The `.ovpn` file, usernames and passwords are encrypted with a password you choose.
 

@@ -187,7 +187,11 @@ class VPNManager(QObject):
         prepared copy in ~/.config/nasse-browser/vpn/. `confirm_server_check(name)` is asked whether
         to add a check for that server name if the config has none."""
         text = Path(path).read_text(encoding="utf-8")
-        prepared = prepare(text, os.path.dirname(os.path.abspath(path)))
+        return self.import_text(text, os.path.basename(path), os.path.dirname(os.path.abspath(path)), confirm_server_check)
+
+    def import_text(self, text: str, config_name: str, base_dir: str, confirm_server_check) -> Prepared:
+        """The same for a config that isn't in a file of its own (imported settings)."""
+        prepared = prepare(text, base_dir)
         config_text, check_note = prepared.text, ""
         if prepared.missing_server_check:
             name = prepared.suggested_server_name
@@ -201,11 +205,11 @@ class VPNManager(QObject):
         with os.fdopen(fd, "w") as f:
             f.write(config_text)
         st = self.settings
-        st.set("vpn_config_name", os.path.basename(path))
+        st.set("vpn_config_name", config_name)
         st.set("vpn_needs_login", prepared.needs_credentials)
         st.set("vpn_needs_key_password", prepared.needs_key_password)
         st.set("vpn_remotes", ", ".join(prepared.remotes))
-        applog.log.add(INFO, "VPN", f"Imported VPN config “{os.path.basename(path)}” (servers: {', '.join(prepared.remotes)})"
+        applog.log.add(INFO, "VPN", f"Imported VPN config “{config_name}” (servers: {', '.join(prepared.remotes)})"
                        + (f"; removed: {'; '.join(prepared.removed)}" if prepared.removed else "") + check_note)
         return prepared
 
@@ -289,7 +293,7 @@ class VPNManager(QObject):
         run_async(lambda: self._pkexec(["install", helper_src, str(os.getuid())]), ok, failed)
 
     def uninstall_helper(self, done, failed) -> None:
-        self.disconnect()
+        self.disconnect_vpn()
 
         def ok(_):
             applog.log.info("VPN helper removed", "VPN")
@@ -305,7 +309,7 @@ class VPNManager(QObject):
         st = self.settings
         if not (self.enabled or force):
             if self.state != OFF:
-                on_main(lambda: (self.disconnect(), self._set(OFF)))
+                on_main(lambda: (self.disconnect_vpn(), self._set(OFF)))
             return
         if self.is_up:
             return
@@ -363,7 +367,7 @@ class VPNManager(QObject):
             self._result = f"The VPN didn't connect within {CONNECT_TIMEOUT} seconds."
         if self._result is not None:
             message = self._result
-            on_main(lambda: (self.disconnect(), self._set(FAILED, error=message)))
+            on_main(lambda: (self.disconnect_vpn(), self._set(FAILED, error=message)))
             applog.log.add_threadsafe(ERROR, "VPN", f"VPN connection failed: {message}")
             raise VPNError(message)
         step("VPN connected")
@@ -407,7 +411,7 @@ class VPNManager(QObject):
         for cmd in ("state on all", "log on", "bytecount 2", "hold release"):
             client.send(cmd)
 
-    def disconnect(self) -> None:
+    def disconnect_vpn(self) -> None:
         if self._client is None:
             if os.path.exists(socket_path()) and _helper_present():
                 run_async(lambda: self._sudo(["disconnect"]))

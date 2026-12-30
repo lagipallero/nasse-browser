@@ -9,7 +9,11 @@ update-desktop-database "$DATA/applications" >/dev/null 2>&1 || true
 if [ "${1:-}" = "--purge" ]; then
     rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/nasse-browser" "${XDG_STATE_HOME:-$HOME/.local/state}/nasse-browser" \
            "${XDG_CACHE_HOME:-$HOME/.cache}/nasse-browser"
-    command -v secret-tool >/dev/null && secret-tool clear service nasse-browser account webdav-password 2>/dev/null || true
+    if command -v secret-tool >/dev/null; then
+        for account in webdav-password vpn-password vpn-key-password dsm-password dsm-device; do
+            secret-tool clear service nasse-browser account "$account" 2>/dev/null || true
+        done
+    fi
     echo "nasse-browser and its settings were removed."
 else
     echo "nasse-browser was removed. Settings are kept in ~/.config/nasse-browser (use --purge to remove them too)."

@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import shutil
 import subprocess
 import urllib.parse
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, QStandardPaths, Signal
 
-from .util import APP_NAME, CONFIG_DIR, DEFAULT_HIDE_PATTERNS, parse_patterns
+from .util import APP_NAME, CONFIG_DIR, DEFAULT_HIDE_PATTERNS, HiddenItems, parse_patterns, rwithin
 
 VENDORS = [
     ("other", "Generic WebDAV (Synology, QNAP, …)"),
@@ -69,7 +70,7 @@ class ServerSettings:
 
     @property
     def account_name(self) -> str:
-        """"topi @ Nasse", or just the server's name when there's no username."""
+        """"anna @ Home server", or just the server's name when there's no username."""
         user = self.username.strip()
         return f"{user} @ {self.display_name}" if user and self.is_complete else self.display_name
 
@@ -81,6 +82,14 @@ DEFAULTS = {
     "auto_show_transfers": True,
     "auto_remove_completed": False,
     "hide_moves": False,
+    "verify_folders": True,         # after copying a folder, check that every file is there
+    "verify_transfers": False,      # compare MD5 checksums after copying (Synology only)
+    "checksum_speed": 0.0,          # measured: bytes per second the server reads for MD5
+    "compare_names": True,          # Compare & Verify: what counts, or is shown
+    "compare_folder_names": True,
+    "compare_sizes": True,
+    "compare_contents": True,
+    "compare_dates": True,
     "drag_out_downloads": True,     # dropping items outside the window downloads them
     "vpn_enabled": False,
     "vpn_mode": "always",           # "always" | "when_needed"
@@ -93,12 +102,24 @@ DEFAULTS = {
     "vpn_use_server_login": False,  # VPN login = the server's username/password
     "hide_enabled": True,
     "hide_patterns": DEFAULT_HIDE_PATTERNS,
+    "hidden_folders": "[]",         # paths of folders hidden with the context menu, as JSON
+    "show_hidden": False,           # View menu: show everything that is hidden
     "quick_search": True,
     "read_only": False,
     "open_mode": "player",          # "player" (stream URL) or "default" (download, then system default app)
     "player_command": "",           # "" = detect (vlc, mpv, …)
+    "preview_limit_mb": 100,        # larger files aren't downloaded for a space-bar preview
     "deep_search_folders": True,
     "deep_search_files": True,
+    "drive_enabled": True,          # public links with Synology Drive
+    "show_link_symbols": True,      # link symbols on what is shared in Synology Drive
+    "dsm_use_server_login": True,   # DSM login = the server's username/password
+    "dsm_username": "",
+    "lan_address": "",              # reaches Synology Drive; "" = the server's address with DSM's port
+    "dsm_address": "",              # DSM in a web browser; "" = the LAN address with DSM's port
+    "public_address": "",           # put in public links; "" = the VPN server's address
+    "asked_to_import": False,       # at the first start
+    "login_missing": False,         # imported settings: the server's login hasn't been entered yet
 }
 
 
@@ -109,9 +130,15 @@ class Settings(QObject):
         super().__init__()
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         self._q = QSettings(str(CONFIG_DIR / f"{APP_NAME}.conf"), QSettings.IniFormat)
+        # Read once: background work reads settings too, and a QSettings belongs to one thread.
+        self._prefs = {k: self._q.value(f"prefs/{k}", v, type=type(v)) for k, v in DEFAULTS.items()}
+        self._server = self._read_server()
 
     # -- server
     def server(self) -> ServerSettings:
+        return replace(self._server)
+
+    def _read_server(self) -> ServerSettings:
         s = ServerSettings()
         for f in fields(ServerSettings):
             default = getattr(s, f.name)
@@ -119,6 +146,7 @@ class Settings(QObject):
         return s
 
     def set_server(self, s: ServerSettings) -> None:
+        self._server = replace(s)
         for f in fields(ServerSettings):
             self._q.setValue(f"server/{f.name}", getattr(s, f.name))
         self._q.sync()
@@ -126,12 +154,12 @@ class Settings(QObject):
 
     # -- preferences
     def get(self, key: str):
-        default = DEFAULTS[key]
-        return self._q.value(f"prefs/{key}", default, type=type(default))
+        return self._prefs[key]
 
     def set(self, key: str, value) -> None:
         if self.get(key) == value:
             return
+        self._prefs[key] = value
         self._q.setValue(f"prefs/{key}", value)
         self._q.sync()
         self.changed.emit(key)
@@ -145,6 +173,36 @@ class Settings(QObject):
 
     def hide_patterns(self) -> list[str]:
         return parse_patterns(self.get("hide_patterns")) if self.get("hide_enabled") else []
+
+    # Hidden folders: paths on the server.
+    def hidden_folders(self) -> set[str]:
+        try:
+            folders = json.loads(self.get("hidden_folders"))
+        except ValueError:
+            return set()
+        return {f for f in folders if isinstance(f, str)} if isinstance(folders, list) else set()
+
+    def _save_hidden_folders(self, folders: set[str]) -> None:
+        self.set("hidden_folders", json.dumps(sorted(folders), ensure_ascii=False))
+
+    def hide_folders(self, paths: list[str], hide: bool) -> None:
+        now = self.hidden_folders()
+        self._save_hidden_folders(now | set(paths) if hide else now - set(paths))
+
+    def folder_moved(self, path: str, dest: str) -> None:
+        """Renamed or moved in the app: it stays hidden, and so do the folders in it."""
+        self._save_hidden_folders({dest + f[len(path):] if rwithin(f, path) else f for f in self.hidden_folders()})
+
+    def folder_deleted(self, path: str) -> None:
+        """Deleted in the app: a new one with the same name isn't hidden."""
+        self._save_hidden_folders({f for f in self.hidden_folders() if not rwithin(f, path)})
+
+    def hidden(self) -> HiddenItems:
+        return HiddenItems(self.hide_patterns(), self.hidden_folders())
+
+    def active_hidden(self) -> HiddenItems:
+        """Nothing while hidden items are shown (View menu)."""
+        return HiddenItems() if self.get("show_hidden") else self.hidden()
 
     def player_command(self) -> list[str] | None:
         """The media player to stream to, as an argv prefix; None if none is found."""

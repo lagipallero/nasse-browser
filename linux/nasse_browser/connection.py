@@ -8,10 +8,11 @@ import uuid
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import applog
+from .dsm import Storage
 from .rclone import RcClient, RcError, RcloneDaemon
 from .settings import PasswordStore, ServerSettings, Settings
 from .vpn import VPNManager
-from .util import REMOTE, on_main, rfs, run_async, url_encode_path
+from .util import REMOTE, fmt_bytes, on_main, rfs, run_async, run_thread, url_encode_path
 
 NOT_CONFIGURED, CONNECTING, CONNECTED, FAILED = "not_configured", "connecting", "connected", "failed"
 # Disconnected on request: the only state the app doesn't reconnect from by itself.
@@ -80,6 +81,10 @@ class Connection(QObject):
         self.last_check: float | None = None
         self._attempt = 0
         self._probing = False
+        # Used and total space on the server (.used, .total); None if it doesn't tell.
+        self.storage = None
+        self._last_storage_check = float("-inf")
+        self.dsm_storage = lambda: None     # set by the Synology part: asks DSM (blocks)
 
         self._stream_lock = threading.Lock()
         self._stream_base: str | None = None
@@ -94,7 +99,7 @@ class Connection(QObject):
         self._retry = QTimer(self)
         self._retry.setSingleShot(True)
         self._retry.setInterval(RETRY_INTERVAL * 1000)
-        self._retry.timeout.connect(lambda: self.connect(background=True))
+        self._retry.timeout.connect(lambda: self.connect_server(background=True))
 
     @property
     def client(self) -> RcClient | None:
@@ -103,6 +108,43 @@ class Connection(QObject):
     @property
     def is_connected(self) -> bool:
         return self.state == CONNECTED
+
+    @property
+    def can_reconnect(self) -> bool:
+        return self.server.is_complete and self.state != CONNECTING
+
+    def refresh_storage(self) -> None:
+        """Asks the server how much space is used: after connecting, and when the connection status is
+        opened. One small request, as the server keeps count; adding up all files would take listing them all."""
+        client, attempt = self.client, self._attempt
+        now = time.monotonic()
+        if client is None or not self.is_connected or (self.storage and now - self._last_storage_check < 30):
+            return
+        self._last_storage_check = now
+
+        def work():
+            # WebDAV's own way (RFC 4331). Not every server has it.
+            try:
+                r = client.call("operations/about", {"fs": rfs()}, quiet=True)
+                used, total = r.get("used"), r.get("total")
+                if used is not None and total is None and r.get("free") is not None:
+                    total = used + max(0, r["free"])
+                if used is not None and total and 0 <= used <= total:
+                    return Storage(used, total), "WebDAV"
+            except RcError:
+                pass
+            return self.dsm_storage(), "DSM"
+
+        def done(result):
+            new, source = result
+            if new is None or attempt != self._attempt or not self.is_connected:
+                return                      # (no answer right now: keep the last one)
+            if self.storage is None:
+                applog.log.info(f"Server space: {fmt_bytes(new.used)} of {fmt_bytes(new.total)} used (from {source})")
+            self.storage = new
+            self.health_changed.emit()
+
+        run_thread(work, done, lambda e: None)
 
     def _set_state(self, state: str) -> None:
         self.state = state
@@ -113,11 +155,28 @@ class Connection(QObject):
     def save_and_connect(self, server: ServerSettings, password: str) -> None:
         self.server = server.normalized()
         self.settings.set_server(self.server)
+        self.settings.set("login_missing", False)
         run_async(lambda: self.passwords.save(password))
-        self.connect(password=password)
+        self.connect_server(password=password)
 
-    def connect(self, password: str | None = None, background: bool = False) -> None:
-        """`background`: an automatic retry; keeps showing the error until it works."""
+    def pause(self, vpn_too: bool) -> None:
+        """Before other settings take effect: stops what uses the current ones. Then call connect_server()."""
+        self._attempt += 1
+        self._retry.stop()
+        self._health.stop()
+        self.cancel_transfers()
+        if vpn_too:
+            self.vpn.disconnect_vpn()
+        self._set_state(CONNECTING)
+
+    def apply_transfer_settings(self) -> None:
+        client, n = self.client, int(self.settings.get("transfers"))
+        if client is not None:
+            run_async(lambda: client.call("options/set", {"main": {"Transfers": n}}, quiet=True))
+
+    def connect_server(self, password: str | None = None, background: bool = False) -> None:
+        """(Not named connect(): older versions of PySide6 then take it for Qt’s own.)
+        `background`: an automatic retry; keeps showing the error until it works."""
         self._attempt += 1
         attempt = self._attempt
         if not background:
@@ -127,8 +186,15 @@ class Connection(QObject):
             self._set_state(NOT_CONFIGURED)
             return
         self._health.stop()
+        if self.settings.get("login_missing"):
+            # Imported settings: a server that doesn't know us may block us for trying without a login.
+            self._retry.stop()
+            self.error, self.retrying = "Enter your username and password in Settings → Server.", False
+            self._set_state(FAILED)
+            return
         if not background:
             applog.log.info(f"Connecting to {self.server.url}…")
+            self.storage = None
             self._set_state(CONNECTING)
         server = self.server
         transfers = self.settings.get("transfers")
@@ -201,6 +267,7 @@ class Connection(QObject):
             self.health_changed.emit()
             self._health.start()
             self.connected.emit()
+            self.refresh_storage()
 
         def failed(e: Exception):
             if attempt != self._attempt:
@@ -236,7 +303,7 @@ class Connection(QObject):
         self._set_state(FAILED)
         self._retry.start(2000)       # the connection is handled by the app, always
 
-    def disconnect(self) -> None:
+    def disconnect_server(self) -> None:
         """Disconnects the server and the VPN on request, and stays disconnected (no automatic
         reconnecting) until Connect, a changed server saved in Settings, or the next launch.
         Stops running transfers."""
@@ -247,8 +314,9 @@ class Connection(QObject):
         with self._stream_lock:
             self._stream_base = None
         self.daemon.stop()
-        self.vpn.disconnect()
+        self.vpn.disconnect_vpn()
         self.error, self.retrying, self.busy, self.latency_ms = "", False, False, None
+        self.storage = None
         self._set_state(DISCONNECTED)
         applog.log.info(f"Disconnected from {self.server.url} (and the VPN), as asked. "
                         "Not reconnecting until you connect again.")

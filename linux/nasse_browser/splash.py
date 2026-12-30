@@ -101,7 +101,7 @@ class Splash(QWidget):
 
         settings_btn.clicked.connect(self.open_settings)
         browser_btn.clicked.connect(self._show_browser)
-        retry_btn.clicked.connect(lambda: conn.connect())
+        retry_btn.clicked.connect(lambda: conn.connect_server())
         conn.state_changed.connect(self._state)
         conn.step_changed.connect(lambda text: self.connecting_text.setText(text))
         self._shown = QElapsedTimer()
@@ -147,6 +147,6 @@ class Splash(QWidget):
 
     def keyPressEvent(self, e) -> None:
         if e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.pages.currentIndex() == 1:
-            self.conn.connect()
+            self.conn.connect_server()
         else:
             super().keyPressEvent(e)

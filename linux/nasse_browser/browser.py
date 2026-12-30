@@ -1,27 +1,32 @@
 """The main browser window: folder tree, toolbar with live status, quick search, file actions."""
 from __future__ import annotations
 
-import time
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QModelIndex, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QModelIndex, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QPainter, \
     QPixmap
 from PySide6.QtWidgets import (QGraphicsOpacityEffect, QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
-                               QStyle, QToolBar, QToolButton, QTreeView, QVBoxLayout, QWidget)
+                               QStyle, QStyledItemDelegate, QToolBar, QToolButton, QToolTip, QTreeView, QVBoxLayout,
+                               QWidget)
 
 from . import applog
-from .connection import CONNECTED, CONNECTING, DISCONNECTED, FAILED, NOT_CONFIGURED, PROBE_INTERVAL, PROBE_TIMEOUT, Connection
-from .icons import theme_icon
+from .checks import SERVER, Copies, Place, existing_local, filter_rule, local_copies, symbolic_links
+from .connection import CONNECTED, CONNECTING, DISCONNECTED, FAILED, NOT_CONFIGURED, Connection
+from .foldersizes import FolderSizes
+from .icons import kind, link_mark, theme_icon
 from .model import DATE, KIND, MIME_REMOTE, NAME, SIZE, FilterProxy, Node, RemoteModel
+from .preview import Preview, PreviewFile
 from .rclone import RcError
 from .settings import Settings
+from .sharelinks import ShareLinks
+from .sharing import SynologySharing
+from .statuspopup import StatusPopup
 from .transfers import COPY, DOWNLOAD, MOVE, UPLOAD, TransferManager
-from .util import (CACHE_DIR, fmt_bytes, fmt_bytes_fixed, fmt_date, fmt_speed_fixed, rdisplay, rfs, rjoin, rname,
-                   rparent,
-                   run_async, rwithin, unique_path)
+from .util import (CACHE_DIR, fmt_bytes, fmt_count, fmt_date, fmt_speed_fixed, nfc, rdisplay, rfs, rjoin, rname, rparent,
+                   run_async, rwithin, tilde, unique_path, url_encode_path)
 
 EXPAND_LIMIT = 500
 
@@ -38,11 +43,70 @@ def _dot(color: str) -> QIcon:
     return QIcon(pm)
 
 
+class ItemDelegate(QStyledItemDelegate):
+    """Draws the link symbol of shared items at the end of the name, and hidden items (while they are shown)
+    fainter than the others."""
+    MARK = 16
+
+    def __init__(self, browser: "BrowserWindow") -> None:
+        super().__init__(browser)
+        self.browser = browser
+
+    def _mark(self, index: QModelIndex) -> bool | None:
+        """None: no symbol; True: has a public link."""
+        return self.browser.shared_mark(self.browser.proxy.node(index)) if index.column() == NAME else None
+
+    def _mark_rect(self, rect: QRect) -> QRect:
+        return QRect(rect.right() - self.MARK - 4, rect.center().y() - self.MARK // 2 + 1, self.MARK, self.MARK)
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        b = self.browser
+        node = b.proxy.node(index)
+        painter.save()
+        if b.settings.get("show_hidden") and b.is_hidden(node):
+            painter.setOpacity(0.45 * painter.opacity())
+        state = self._mark(index)
+        if state is None:
+            super().paint(painter, option, index)
+        else:
+            whole = QRect(option.rect)
+            painter.save()
+            # The selection's background goes behind the symbol too.
+            style = b.tree.style()
+            style.drawPrimitive(QStyle.PE_PanelItemViewItem, option, painter, b.tree)
+            painter.restore()
+            option.rect = whole.adjusted(0, 0, -self.MARK - 8, 0)
+            super().paint(painter, option, index)
+            option.rect = whole
+            kind_ = "copied" if b.just_copied == node.path else "link" if state else "people"
+            painter.drawPixmap(self._mark_rect(whole), link_mark(kind_, self.MARK, b.devicePixelRatioF()))
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index) -> bool:
+        if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick) \
+                and event.button() == Qt.LeftButton and self._mark(index) \
+                and self._mark_rect(option.rect).contains(event.position().toPoint()):
+            if event.type() == QEvent.MouseButtonRelease:
+                node = self.browser.proxy.node(index)
+                self.browser.links.copy(node.path, node.name)
+            return True
+        return super().editorEvent(event, model, option, index)
+
+    def helpEvent(self, event, view, option, index) -> bool:
+        state = self._mark(index)
+        if state is not None and event.type() == QEvent.ToolTip and self._mark_rect(option.rect).contains(event.pos()):
+            QToolTip.showText(event.globalPos(), "Copy the public link" if state else
+                              "Shared with certain people in Synology Drive", view)
+            return True
+        return super().helpEvent(event, view, option, index)
+
+
 class RemoteTree(QTreeView):
     """Tree with file-manager keys: typing starts the quick search, Enter opens, Delete deletes."""
     type_to_search = Signal(str)
     open_requested = Signal()
     delete_requested = Signal()
+    preview_requested = Signal()
     escape = Signal()
     dragged_out = Signal(list)   # nodes dropped outside the browser window
 
@@ -114,6 +178,10 @@ class RemoteTree(QTreeView):
         if key == Qt.Key_Escape:
             self.escape.emit()
             return
+        if key == Qt.Key_Space and not mods & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier):
+            if not e.isAutoRepeat():
+                self.preview_requested.emit()
+            return
         text = e.text()
         if (self.quick_search_enabled and text and text.isprintable() and not text.isspace()
                 and not mods & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)):
@@ -127,17 +195,29 @@ class BrowserWindow(QMainWindow):
     show_log = Signal()
     show_settings = Signal()
     deep_search = Signal(str)
+    compare = Signal(str, str, bool)            # path, name, is it a folder
+    check_for_updates = Signal()
+    import_settings = Signal()
+    export_settings = Signal()
+    show_about = Signal()
 
-    def __init__(self, conn: Connection, settings: Settings, transfers: TransferManager) -> None:
+    def __init__(self, conn: Connection, settings: Settings, transfers: TransferManager, sizes: FolderSizes,
+                 sharing: SynologySharing, preview: Preview) -> None:
         super().__init__()
         self.conn, self.settings, self.tm = conn, settings, transfers
+        self.sizes, self.sharing, self.preview = sizes, sharing, preview
+        self.hidden = settings.hidden()
+        self.just_copied = ""           # path of the item whose link was copied just now
+        self._busy_count = 0
+        self.quit_without_asking = False
         self.setWindowTitle("nasse-browser")
         self.resize(1000, 640)
         self.setAcceptDrops(True)   # only to notice drags leaving the window (see dragEnterEvent)
 
-        self.model = RemoteModel(conn)
+        self.model = RemoteModel(conn, sizes)
         self.proxy = FilterProxy(self.model)
-        self.proxy.set_patterns(settings.hide_patterns())
+        self.proxy.set_hidden(settings.active_hidden())
+        self.links = ShareLinks(self, sharing, self._set_busy, self._link_copied)
         self._expanded_before_search: list[str] | None = None
         self._expand_generation = 0
 
@@ -170,7 +250,7 @@ class BrowserWindow(QMainWindow):
         self._build_toolbar()
         self._build_status_bar()
 
-        self.try_again.clicked.connect(lambda: conn.connect())
+        self.try_again.clicked.connect(lambda: conn.connect_server())
         self.open_settings_btn.clicked.connect(self.show_settings)
         conn.state_changed.connect(self._on_state)
         conn.health_changed.connect(self._update_pill)
@@ -181,7 +261,14 @@ class BrowserWindow(QMainWindow):
         transfers.totals_changed.connect(self._update_status)
         transfers.connection_restored.connect(self.refresh_all)
         settings.changed.connect(self._on_setting)
+        sizes.changed.connect(self._update_status)
+        sizes.problem.connect(lambda path, text: self._error(f"Could not calculate the size of “{rname(path)}”", text))
+        sharing.changed.connect(self._on_sharing)
+        sharing.shared_changed.connect(self.tree.viewport().update)
+        self.popup = StatusPopup(conn, transfers, sharing, self)
+        self.popup.show_settings.connect(self.show_settings)
         self._on_state(conn.state)
+        self._on_sharing()
 
     # ================================================================ construction
 
@@ -209,6 +296,8 @@ class BrowserWindow(QMainWindow):
             t.setColumnWidth(col, width)
         t.quick_search_enabled = self.settings.get("quick_search")
 
+        t.setItemDelegate(ItemDelegate(self))
+        t.preview_requested.connect(lambda: self.preview.toggle(self._preview_file(), t))
         t.customContextMenuRequested.connect(self._context_menu)
         t.doubleClicked.connect(self._double_clicked)
         t.type_to_search.connect(self.begin_quick_search)
@@ -217,11 +306,12 @@ class BrowserWindow(QMainWindow):
         t.escape.connect(self.end_quick_search)
         t.dragged_out.connect(self._dragged_out)
         t.selectionModel().selectionChanged.connect(lambda *_: self._update_status())
+        t.selectionModel().currentChanged.connect(lambda *_: self.preview.selection_changed(self._preview_file(), t))
         self.model.rename_requested.connect(self.rename)
         self.model.drop_remote.connect(self.transfer_remote)
         self.model.drop_local.connect(self.upload)
         self.model.load_failed.connect(lambda node, msg: self._show_error_text(msg))
-        self.model.loading_changed.connect(lambda busy: self.busy.setVisible(busy))
+        self.model.loading_changed.connect(lambda busy: self._set_busy(+1 if busy else -1))
         self.model.rowsInserted.connect(lambda *_: self._update_status())
         self.tree = t
 
@@ -260,6 +350,13 @@ class BrowserWindow(QMainWindow):
         a.triggered.connect(lambda *_: slot())
         return a
 
+    def _toggle(self, text: str, key: str, shortcut=None) -> QAction:
+        a = self._act(text, lambda: self.settings.set(key, a.isChecked()), shortcut)
+        a.setCheckable(True)
+        a.setChecked(self.settings.get(key))
+        self.settings.changed.connect(lambda k: k == key and a.setChecked(self.settings.get(key)))
+        return a
+
     def _build_actions(self) -> None:
         self.a_new_folder = self._act("New Folder", self.new_folder, "Ctrl+Shift+N",
                                       theme_icon("folder-new", QStyle.SP_FileDialogNewFolder))
@@ -275,6 +372,12 @@ class BrowserWindow(QMainWindow):
         self.a_rename = self._act("Rename", self.begin_rename, "F2")
         self.a_delete = self._act("Delete…", self.delete_selection, None,
                                   theme_icon("edit-delete", QStyle.SP_TrashIcon))
+        self.a_compare = self._act("Compare && Verify…", self.compare_selection)
+        self.a_share = self._act("Share…", self.share_selection)
+        self.a_import = self._act("Import Settings…", self.import_settings.emit)
+        self.a_export = self._act("Export Settings…", self.export_settings.emit)
+        self.a_updates = self._act("Check for Updates…", self.check_for_updates.emit)
+        self.a_about = self._act("About nasse-browser", self.show_about.emit)
         self.a_quit = self._act("Quit", lambda: self.close_app(), "Ctrl+Q")
         self.a_settings = self._act("Settings…", self.show_settings.emit, "Ctrl+,",
                                     theme_icon("preferences-system", QStyle.SP_FileDialogDetailedView))
@@ -283,8 +386,17 @@ class BrowserWindow(QMainWindow):
                                 "Ctrl+Shift+F", theme_icon("system-search", QStyle.SP_FileDialogContentsView))
         self.a_refresh = self._act("Refresh", self.refresh_all, QKeySequence.Refresh,
                                    theme_icon("view-refresh", QStyle.SP_BrowserReload))
-        self.a_expand_all = self._act("Expand All Folders", lambda: self.expand_tree(None))
-        self.a_collapse_all = self._act("Collapse All Folders", lambda: self.collapse_tree(None))
+        self.a_reconnect = self._act("Reconnect", self.sharing.reconnect, "Ctrl+Shift+R",
+                                     theme_icon("network-connect", QStyle.SP_ComputerIcon))
+        self.a_reconnect.setToolTip("Reconnect to the server (Ctrl+Shift+R)")
+        self.a_expand = self._act("Expand Selected Folder and Subfolders",
+                                  lambda: self.expand_tree(self.selected()[0]))
+        self.a_collapse = self._act("Collapse Selected Folder and Subfolders",
+                                    lambda: self.collapse_tree(self.selected()[0]))
+        self.a_expand_all = self._act("Expand All Folders", lambda: self.expand_tree(None), "Ctrl+Alt+Right")
+        self.a_collapse_all = self._act("Collapse All Folders", lambda: self.collapse_tree(None), "Ctrl+Alt+Left")
+        self.a_show_hidden = self._toggle("Show Hidden Items", "show_hidden", "Ctrl+Shift+.")
+        self.a_link_symbols = self._toggle("Show Link Symbols on Shared Items", "show_link_symbols")
         self.a_transfers = self._act("Transfers", self.show_transfers.emit, "Ctrl+Shift+T",
                                      theme_icon("network-transmit-receive", QStyle.SP_DriveNetIcon))
         self.a_log = self._act("Log", self.show_log.emit, "Ctrl+Shift+L")
@@ -294,16 +406,22 @@ class BrowserWindow(QMainWindow):
         mb = self.menuBar()
         m = mb.addMenu("&File")
         for a in (self.a_new_folder, self.a_upload, self.a_upload_dir, None, self.a_download, self.a_download_to,
-                  None, self.a_open_player, self.a_open_default, None, self.a_rename, self.a_delete, None, self.a_quit):
+                  self.a_compare, self.a_share, None, self.a_open_player, self.a_open_default, None, self.a_rename,
+                  self.a_delete, None, self.a_quit):
             m.addSeparator() if a is None else m.addAction(a)
         e = mb.addMenu("&Edit")
-        e.addAction(self.a_settings)
+        for a in (self.a_settings, None, self.a_import, self.a_export):
+            e.addSeparator() if a is None else e.addAction(a)
         v = mb.addMenu("&View")
-        for a in (self.a_quick, self.a_deep, None, self.a_refresh, None, self.a_expand_all, self.a_collapse_all):
+        for a in (self.a_quick, self.a_deep, None, self.a_expand, self.a_collapse, self.a_expand_all, self.a_collapse_all,
+                  None, self.a_refresh, self.a_reconnect, None, self.a_show_hidden, self.a_link_symbols):
             v.addSeparator() if a is None else v.addAction(a)
         w = mb.addMenu("&Window")
         w.addAction(self.a_transfers)
         w.addAction(self.a_log)
+        h = mb.addMenu("&Help")
+        h.addAction(self.a_updates)
+        h.addAction(self.a_about)
 
     def _build_toolbar(self) -> None:
         tb = QToolBar("Main")
@@ -314,11 +432,9 @@ class BrowserWindow(QMainWindow):
 
         self.pill = QToolButton()
         self.pill.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.pill.setPopupMode(QToolButton.InstantPopup)
+        self.pill.setAutoRaise(True)
         self.pill.setToolTip("Server connection: click for details")
-        self.pill_menu = QMenu(self.pill)
-        self.pill_menu.aboutToShow.connect(self._fill_pill_menu)
-        self.pill.setMenu(self.pill_menu)
+        self.pill.clicked.connect(lambda: self.popup.open_below(self.pill))
         tb.addWidget(self.pill)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -329,6 +445,7 @@ class BrowserWindow(QMainWindow):
         gap.setFixedWidth(6)
         tb.addWidget(gap)
         tb.addAction(self.a_refresh)
+        tb.addAction(self.a_reconnect)
         tb.addAction(self.a_transfers)
         tb.addAction(self.a_settings)
         self.search_field.setFont(self.pill.font())     # the same text size as the connection status
@@ -382,6 +499,7 @@ class BrowserWindow(QMainWindow):
         for a in (self.a_new_folder, self.a_upload, self.a_upload_dir, self.a_refresh, self.a_quick, self.a_deep,
                   self.a_expand_all, self.a_collapse_all):
             a.setEnabled(connected)
+        self.a_reconnect.setEnabled(self.conn.can_reconnect)
         self._apply_read_only()
         self.search_field.setEnabled(connected)
         self.setWindowTitle(f"nasse-browser — {self.conn.server.display_name}" if self.conn.server.is_complete
@@ -396,7 +514,7 @@ class BrowserWindow(QMainWindow):
 
     def _update_pill(self) -> None:
         c = self.conn
-        host = c.server.account_name       # "topi @ Nasse"
+        host = c.server.account_name       # "anna @ Home server"
         offline = c.is_connected and (not c.reachable or self.tm.waiting_for_connection)
         if c.vpn.is_up:
             host = "🔒 " + host            # connected through the VPN
@@ -429,50 +547,38 @@ class BrowserWindow(QMainWindow):
         else:
             self.tree.viewport().setGraphicsEffect(None)
 
-    def _fill_pill_menu(self) -> None:
-        c, m = self.conn, self.pill_menu
-        m.clear()
-        vpn = c.vpn
-        if vpn.enabled or vpn.state != "off":
-            m.addSection("VPN")
-            rows = [f"VPN: {vpn.state_text()}",
-                    f"Config: {self.settings.get('vpn_config_name') or '—'}",
-                    f"VPN address: {vpn.local_ip or '—'}",
-                    f"VPN server: {vpn.server or self.settings.get('vpn_remotes') or '—'}"]
-            if vpn.is_up:
-                rows.append(f"Traffic: ↓ {fmt_bytes_fixed(vpn.bytes_in)}   ↑ {fmt_bytes_fixed(vpn.bytes_out)}")
-                if vpn.connected_since:
-                    rows.append(f"Connected for {int((time.time() - vpn.connected_since) / 60)} min")
-            for r in rows:
-                m.addAction(r).setEnabled(False)
-            if vpn.is_up:
-                m.addAction("Disconnect VPN", vpn.disconnect)
-            else:
-                m.addAction("Connect VPN", lambda: c.connect()).setEnabled(vpn.enabled)
-            m.addSection("Server")
-        offline = c.is_connected and not c.reachable
-        state = {CONNECTED: "Connected", CONNECTING: "Connecting…", FAILED: "Not connected",
-                 NOT_CONFIGURED: "No server configured", DISCONNECTED: "Disconnected"}[c.state]
-        if offline:
-            state = "Server not responding (offline)"
-        rows = [state, f"Server: {c.server.url if c.server.is_complete else '—'}",
-                f"User: {c.server.username or '—'}",
-                "Response time: slow (busy with transfers)" if c.busy else
-                f"Response time: {c.latency_ms} ms" if c.latency_ms is not None else "Response time: —",
-                f"Download speed: {fmt_speed_fixed(self.tm.download_speed)}",
-                f"Upload speed: {fmt_speed_fixed(self.tm.upload_speed)}",
-                f"Last checked: {int(time.time() - c.last_check)} s ago" if c.last_check else "Last checked: —",
-                f"rclone: {c.daemon.version or '—'}",
-                f"Checked every {PROBE_INTERVAL} s; no answer within {PROBE_TIMEOUT} s counts as offline,",
-                "unless transfers are still moving data (then the server is busy, not offline)."]
-        if c.state == FAILED:
-            rows.insert(1, f"Error: {c.error}")
-        for r in rows:
-            a = m.addAction(r)
-            a.setEnabled(False)
-        m.addSeparator()
-        m.addAction("Reconnect", lambda: c.connect()).setEnabled(c.server.is_complete and c.state != CONNECTING)
-        m.addAction("Settings…", self.show_settings.emit)
+    def _on_sharing(self) -> None:
+        """Sharing is only there with a Synology NAS."""
+        self.a_share.setVisible(self.sharing.is_synology)
+        self.a_link_symbols.setVisible(self.sharing.is_synology)
+
+    def _set_busy(self, change: int) -> None:
+        self._busy_count += change
+        self.busy.setVisible(self._busy_count > 0)
+
+    def _link_copied(self, path: str) -> None:
+        """A checkmark in the list for a moment."""
+        self.just_copied = path
+        self.tree.viewport().update()
+
+        def over():
+            if self.just_copied == path:
+                self.just_copied = ""
+                self.tree.viewport().update()
+
+        QTimer.singleShot(1500, over)
+
+    def shared_mark(self, node: Node) -> bool | None:
+        """What the link symbol shows: None for none (not shared, or hidden in the View menu)."""
+        return self.sharing.shared_state(node.path) if self.settings.get("show_link_symbols") else None
+
+    def is_hidden(self, node: Node) -> bool:
+        """It, or a folder it's in, would be hidden."""
+        while not node.is_root:
+            if self.hidden.contains(node.name, node.path, node.is_dir):
+                return True
+            node = node.parent
+        return False
 
     def _update_transfer_summary(self) -> None:
         n = self.tm.active_count + self.tm.stream_count
@@ -480,13 +586,19 @@ class BrowserWindow(QMainWindow):
         if self.tm.waiting_for_connection:
             self.transfer_button.setText("Transfers waiting for the connection")
         elif n:
-            self.transfer_button.setText(f"{self.tm.active_summary} · {fmt_speed_fixed(self.tm.total_speed)}")
+            self.transfer_button.setText(f"{self.tm.active_summary} · " + (
+                "verifying…" if self.tm.only_verifying else fmt_speed_fixed(self.tm.total_speed)))
         self.a_transfers.setText(f"Transfers ({n})" if n else "Transfers")
         self._update_pill()
 
     def _on_setting(self, key: str) -> None:
-        if key in ("hide_enabled", "hide_patterns"):
-            self.proxy.set_patterns(self.settings.hide_patterns())
+        if key in ("hide_enabled", "hide_patterns", "hidden_folders", "show_hidden"):
+            self.hidden = self.settings.hidden()
+            self.proxy.set_hidden(self.settings.active_hidden())
+            self.tree.viewport().update()
+            self._update_status()
+        elif key == "show_link_symbols":
+            self.tree.viewport().update()
         elif key == "quick_search":
             on = self.settings.get("quick_search")
             self.tree.quick_search_enabled = on
@@ -560,6 +672,10 @@ class BrowserWindow(QMainWindow):
             a.setEnabled(enabled)
         self.a_delete.setEnabled(enabled and not self.read_only)
         self.a_open_player.setEnabled(any(not n.is_dir for n in sel))
+        self.a_compare.setEnabled(len(sel) == 1)
+        self.a_share.setEnabled(len(sel) == 1)
+        for a in (self.a_expand, self.a_collapse):
+            a.setEnabled(len(sel) == 1 and sel[0].is_dir)
         self.a_rename.setEnabled(len(sel) == 1 and not self.read_only)
         q = self.proxy.query
         if q and not sel:
@@ -572,11 +688,14 @@ class BrowserWindow(QMainWindow):
         elif len(sel) == 1:
             n = sel[0]
             parts = [n.name]
-            from .icons import kind
             parts.append(kind(n.name, n.is_dir))
             if n.is_dir:
                 if n.children is not None:
-                    parts.append(f"{len(n.children)} items")
+                    shown = self.proxy.rowCount(self.proxy.index_for(n))
+                    parts.append(fmt_count(shown, "item"))
+                size = self.sizes.size(n.path)
+                if size:
+                    parts.append(f"{fmt_bytes(size.bytes)} in {fmt_count(size.files, 'file')}")
             else:
                 parts.append(fmt_bytes(n.size))
             if n.mtime:
@@ -682,6 +801,7 @@ class BrowserWindow(QMainWindow):
         if not self.conn.is_connected:
             return
         self.model.load(self.model.root)
+        self.sharing.refresh_shared()
         expanded = set(self._expanded_paths())
 
         def walk(node: Node):
@@ -822,36 +942,66 @@ class BrowserWindow(QMainWindow):
         if not self.conn.is_connected:
             return
         idx = self.tree.indexAt(pos)
-        items = self.selected() if idx.isValid() else []
+        self.context_menu(self.selected() if idx.isValid() else []).exec(self.tree.viewport().mapToGlobal(pos))
+
+    def context_menu(self, items: list[Node]) -> QMenu:
         m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
         if items:
-            if any(not n.is_dir for n in items):
+            one = items[0] if len(items) == 1 else None
+            all_folders = all(n.is_dir for n in items)
+            if not all_folders:
                 if self.settings.get("open_mode") == "player":
                     m.addAction(self.a_open_player.icon(), "Open in Media Player", lambda: self.open_in_player(items))
                 m.addAction("Open with Default App", lambda: self.open_with_default(items))
                 m.addSeparator()
             m.addAction(self.a_download.icon(), "Download", lambda: self.download(self.top_level(items)))
             m.addAction("Download To…", lambda: self.download_to(self.top_level(items)))
+            if one:
+                m.addAction("Compare && Verify…", lambda: self.compare.emit(one.path, one.name, one.is_dir))
+            if all_folders:
+                paths, s = [n.path for n in items], "" if one else "s"
+                if all(self.sizes.is_calculating(p) for p in paths):
+                    m.addAction(f"Stop Calculating Size{s}", lambda: self.sizes.stop(paths))
+                else:
+                    known = all(self.sizes.size(p) for p in paths)
+                    m.addAction(f"{'Update' if known else 'Get'} Folder Size{s}", lambda: self.sizes.calculate(paths))
             m.addSeparator()
-            if len(items) == 1 and items[0].is_dir:
-                folder = items[0]
-                m.addAction(f"Expand “{folder.name}” and Subfolders", lambda: self.expand_tree(folder))
-                m.addAction(f"Collapse “{folder.name}” and Subfolders", lambda: self.collapse_tree(folder))
+            if one:
+                m.addAction("Copy Local Link", lambda: self.copy_address(one))
+                if self.sharing.shared_state(one.path):
+                    m.addAction("Copy Public Link", lambda: self.links.copy(one.path, one.name))
+                if self.sharing.is_synology:
+                    m.addAction("Share…", lambda: self.links.share(one.path, one.name, one.is_dir))
                 m.addSeparator()
-            if len(items) == 1:
                 m.addAction("Rename", self.begin_rename).setEnabled(not self.read_only)
-                m.addAction("Copy Server Address", lambda: self.copy_address(items[0]))
-            m.addAction(self.a_delete.icon(), "Delete…" if len(items) == 1 else f"Delete {len(items)} Items…",
+            if all_folders:
+                folders, paths = "Folder" if one else f"{len(items)} Folders", [n.path for n in items]
+                hide = not all(p in self.hidden.folders for p in paths)
+                m.addAction(f"{'Hide' if hide else 'Unhide'} {folders}", lambda: self.settings.hide_folders(paths, hide))
+            m.addAction(self.a_delete.icon(), "Delete…" if one else f"Delete {len(items)} Items…",
                         lambda: self.delete(self.top_level(items))).setEnabled(not self.read_only)
             m.addSeparator()
         m.addAction(self.a_new_folder)
         m.addAction(self.a_upload)
         m.addAction(self.a_upload_dir)
-        m.addSeparator()
-        m.addAction(self.a_refresh)
-        m.addAction(self.a_expand_all)
-        m.addAction(self.a_collapse_all)
-        m.exec(self.tree.viewport().mapToGlobal(pos))
+        return m
+
+    def compare_selection(self) -> None:
+        for n in self.selected()[:1]:
+            self.compare.emit(n.path, n.name, n.is_dir)
+
+    def share_selection(self) -> None:
+        for n in self.selected()[:1]:
+            self.links.share(n.path, n.name, n.is_dir)
+
+    def _preview_file(self) -> PreviewFile | None:
+        """The current file: the last clicked one, if several are selected."""
+        idx = self.tree.currentIndex()
+        if not idx.isValid():
+            return None
+        n = self.proxy.node(idx)
+        return PreviewFile(n.path, n.name, n.is_dir, n.size, n.mtime)
 
     def _double_clicked(self, idx: QModelIndex) -> None:
         node = self.proxy.node(idx)
@@ -903,7 +1053,6 @@ class BrowserWindow(QMainWindow):
                 f.path, dest, on_finish=lambda ok, d=dest: ok and QDesktopServices.openUrl(QUrl.fromLocalFile(str(d))))
 
     def copy_address(self, node: Node) -> None:
-        from .util import url_encode_path
         QGuiApplication.clipboard().setText(self.conn.server.url + "/" + url_encode_path(node.path))
 
     # ================================================================ downloads & uploads
@@ -922,18 +1071,61 @@ class BrowserWindow(QMainWindow):
             self.download(nodes, Path(folder))
 
     def download(self, nodes: list[Node], folder: Path | None = None) -> None:
+        """Picks "name (2)" etc. instead of overwriting. Folders that are there already can be merged."""
         folder = folder or self.settings.download_folder()
         folder.mkdir(parents=True, exist_ok=True)
-        for n in nodes:
-            # A leftover <name>.nassepart from an interrupted download is continued, not duplicated.
-            dest = unique_path(folder, n.name)
-            if n.is_dir:
-                dest.mkdir(parents=True, exist_ok=True)
-                self.tm.start_job(DOWNLOAD, n.name, True, rdisplay(n.path), str(dest), "sync/copy",
-                                  {"srcFs": rfs(n.path), "dstFs": str(dest), "createEmptySrcDirs": True},
-                                  local_path=dest)
+
+        def existing(n: Node) -> Path | None:
+            there = Path(existing_local(str(folder / n.name)))
+            return there if n.is_dir and there.is_dir() else None
+
+        conflicts = [n for n in nodes if existing(n)]
+        merge: set[str] = set()
+        for i, n in enumerate(conflicts):
+            box = QMessageBox(QMessageBox.Question, "Folder exists", f"A folder named “{n.name}” already exists in "
+                              f"“{folder.name}” on this computer.", parent=self)
+            box.setInformativeText("Merge copies only the files that aren’t there yet, and then checks that all of them are "
+                                   "there. Keep Both downloads it as a new folder. Nothing is replaced or deleted.")
+            merge_btn = box.addButton("Merge", QMessageBox.AcceptRole)
+            both = box.addButton("Keep Both", QMessageBox.ActionRole)
+            box.setEscapeButton(box.addButton("Stop", QMessageBox.RejectRole))
+            box.setDefaultButton(merge_btn)
+            # (Kept in a variable: Python would delete the checkbox while the dialog still shows it.)
+            to_all = QCheckBox("Apply to all", box)
+            if len(conflicts) > 1:
+                box.setCheckBox(to_all)
             else:
-                self.tm.start_file_download(n.path, dest)
+                to_all.hide()
+            box.exec()
+            if box.clickedButton() not in (merge_btn, both):
+                return
+            rest = conflicts[i:] if to_all.isChecked() else [n]
+            if box.clickedButton() is merge_btn:
+                merge |= {x.path for x in rest}
+            if len(rest) > 1:
+                break
+        for n in nodes:
+            if n.path in merge:
+                self._start_download(n, existing(n), merge=True)
+            else:
+                # A leftover <name>.nassepart from an interrupted download is continued, not duplicated.
+                self._start_download(n, unique_path(folder, n.name))
+
+    def _start_download(self, n: Node, dest: Path, merge: bool = False) -> None:
+        copies = local_copies(dest, n.path, upload=False)
+        if not n.is_dir:
+            self.tm.start_file_download(n.path, dest, copies=copies)
+            return
+        dest.mkdir(parents=True, exist_ok=True)
+        params = {"srcFs": rfs(n.path), "dstFs": str(dest), "createEmptySrcDirs": True}
+        if merge:
+            params["_config"] = {"IgnoreExisting": True}
+            # rclone doesn't see what's behind symbolic links on this computer, and would write through them.
+            links = [filter_rule(name) for name in symbolic_links(str(dest))]
+            if links:
+                params["_filter"] = {"ExcludeRule": [r for link in links for r in (link, link + "/**")]}
+        self.tm.start_job(DOWNLOAD, n.name, True, rdisplay(n.path), tilde(dest), "sync/copy", params, local_path=dest,
+                          copies=copies)
 
     def choose_and_upload(self, folders: bool) -> None:
         if not self.conn.is_connected:
@@ -949,29 +1141,36 @@ class BrowserWindow(QMainWindow):
 
     def upload(self, paths: list[str], dir_path: str) -> None:
         local = [Path(p) for p in paths]
-        names = [p.name for p in local]
-        if not names:
+        if not local:
             return
 
-        def go(allowed: set[str]):
+        def go(allowed: dict[str, tuple[str, bool]]):
             for p in local:
                 if p.name not in allowed:
                     continue
-                dest = rjoin(dir_path, p.name)
+                name, merge = allowed[p.name]
+                dest = rjoin(dir_path, name)
+
+                def refresh(_ok, dest=dest):
+                    self.refresh(dir_path)
+                    self.refresh(dest)
+
                 if p.is_dir():
-                    self.tm.start_job(UPLOAD, p.name, True, str(p), rdisplay(dir_path), "sync/copy",
-                                      {"srcFs": str(p), "dstFs": rfs(dest), "createEmptySrcDirs": True,
-                                       "_filter": {"ExcludeRule": [".DS_Store", "._*"]}},
-                                      on_finish=lambda ok: self.refresh(dir_path))
+                    method = "sync/copy"
+                    params = {"srcFs": str(p), "dstFs": rfs(dest), "createEmptySrcDirs": True,
+                              "_filter": {"ExcludeRule": [".DS_Store", "._*"]}}
+                    if merge:
+                        params["_config"] = {"IgnoreExisting": True}
                 else:
-                    self.tm.start_job(UPLOAD, p.name, False, str(p), rdisplay(dir_path), "operations/copyfile",
-                                      {"srcFs": str(p.parent), "srcRemote": p.name, "dstFs": rfs(), "dstRemote": dest},
-                                      on_finish=lambda ok: self.refresh(dir_path))
+                    method = "operations/copyfile"
+                    params = {"srcFs": str(p.parent), "srcRemote": p.name, "dstFs": rfs(), "dstRemote": dest}
+                self.tm.start_job(UPLOAD, p.name, p.is_dir(), tilde(p), rdisplay(dir_path), method, params,
+                                  on_finish=refresh, copies=local_copies(p, dest, upload=True))
 
         if self.read_only:
-            self._confirm_read_only_upload(names, dir_path, go)
+            self._confirm_read_only_upload([p.name for p in local], dir_path, go)
         else:
-            self._resolve_conflicts(names, dir_path, go)
+            self._resolve_conflicts([(p.name, p.is_dir()) for p in local], dir_path, True, go)
 
     def transfer_remote(self, items: list[tuple[str, bool]], dir_path: str, copy: bool) -> None:
         """Server-side move/copy (drag & drop inside the browser)."""
@@ -983,33 +1182,39 @@ class BrowserWindow(QMainWindow):
         items = [(p, d) for p, d in items if rparent(p) != dir_path]
         if not items:
             return
-        names = [rname(p) for p, _ in items]
 
-        def go(allowed: set[str]):
+        def go(allowed: dict[str, tuple[str, bool]]):
             for path, is_dir in items:
                 if rname(path) in allowed:
-                    self._move_or_copy(path, is_dir, rjoin(dir_path, rname(path)), copy)
+                    name, merge = allowed[rname(path)]
+                    self._move_or_copy(path, is_dir, rjoin(dir_path, name), copy, merge)
 
-        self._resolve_conflicts(names, dir_path, go)
+        self._resolve_conflicts([(rname(p), d) for p, d in items], dir_path, copy, go)
 
-    def _move_or_copy(self, path: str, is_dir: bool, dest: str, copy: bool) -> None:
+    def _move_or_copy(self, path: str, is_dir: bool, dest: str, copy: bool, merge: bool = False) -> None:
         if is_dir:
             method = "sync/copy" if copy else "sync/move"
             params = {"srcFs": rfs(path), "dstFs": rfs(dest), "createEmptySrcDirs": True}
             if not copy:
                 params["deleteEmptySrcDirs"] = True
+            if merge:
+                params["_config"] = {"IgnoreExisting": True}
         else:
             method = "operations/copyfile" if copy else "operations/movefile"
             params = {"srcFs": rfs(), "srcRemote": path, "dstFs": rfs(), "dstRemote": dest}
         src_dir, dst_dir = rparent(path), rparent(dest)
 
-        def refresh(_ok):
+        def refresh(ok):
+            if ok and is_dir and not copy:
+                self.settings.folder_moved(path, dest)
+                self.sizes.moved(path, dest)
             self.refresh(src_dir)
             if dst_dir != src_dir:
                 self.refresh(dst_dir)
 
         self.tm.start_job(COPY if copy else MOVE, rname(path), is_dir, rdisplay(path), rdisplay(dest),
-                          method, params, on_finish=refresh)
+                          method, params, on_finish=refresh,
+                          copies=Copies(Place(SERVER, path), Place(SERVER, dest)) if copy else None)
 
     # ================================================================ rename, delete, new folder
 
@@ -1052,20 +1257,26 @@ class BrowserWindow(QMainWindow):
         client = self.conn.client
 
         def work():
-            errors = []
+            errors, deleted = [], []
             for n in nodes:
                 try:
                     if n.is_dir:
                         client.call("operations/purge", {"fs": rfs(), "remote": n.path})
+                        deleted.append(n.path)
                     else:
                         client.call("operations/deletefile", {"fs": rfs(), "remote": n.path})
                 except RcError as e:
                     errors.append(f"{n.name}: {e}")
-            return errors
+            return errors, deleted
 
         parents = {rparent(n.path) for n in nodes}
 
-        def done(errors):
+        def done(result):
+            errors, deleted = result
+            for p in deleted:
+                self.settings.folder_deleted(p)
+                self.sizes.deleted(p)
+            self.sizes.touched([n.path for n in nodes])
             for p in parents:
                 self.refresh(p)
             if errors:
@@ -1144,7 +1355,7 @@ class BrowserWindow(QMainWindow):
 
     def closeEvent(self, e) -> None:
         """Closing the browser quits the app (after a warning if transfers are running)."""
-        n = self.tm.active_count
+        n = 0 if self.quit_without_asking else self.conn.active_transfers()
         if n:
             box = QMessageBox(QMessageBox.Warning, "Quit",
                               f"{n} transfer{' is' if n == 1 else 's are'} still running.", parent=self)
@@ -1183,8 +1394,8 @@ class BrowserWindow(QMainWindow):
             return "\n".join(f"• {n}" for n in items[:6]) + more
 
         def ask(existing: set[str]) -> None:
-            new = [n for n in names if n not in existing]
-            skipped = [n for n in names if n in existing]
+            new = [n for n in names if nfc(n) not in existing]
+            skipped = [n for n in names if nfc(n) in existing]
             note = "\n\nRead-only mode is on (Settings → Browser)."
             if not new:
                 QMessageBox.information(
@@ -1202,58 +1413,79 @@ class BrowserWindow(QMainWindow):
             box.setDefaultButton(cancel)
             box.exec()
             if box.clickedButton() is upload:
-                proceed(set(new))
+                proceed({n: (n, False) for n in new})
 
         # Always ask the server: the list on screen may be out of date.
-        run_async(lambda: {e.get("Name") for e in
+        run_async(lambda: {nfc(e.get("Name") or "") for e in
                            client.call("operations/list", {"fs": rfs(), "remote": dir_path}).get("list") or []},
                   ask, lambda e: self._error("Could not check what’s already in the folder", e))
 
-    def _resolve_conflicts(self, names: list[str], dir_path: str, proceed) -> None:
-        """Asks Replace / Skip / Stop for names that already exist, then calls proceed(allowed)."""
-        node = self.model.find(dir_path)
-        if node is not None and node.children is not None:
-            self._ask_conflicts(names, {c.name for c in node.children}, dir_path, proceed)
-            return
+    def _resolve_conflicts(self, items: list[tuple[str, bool]], dir_path: str, can_merge: bool, proceed) -> None:
+        """Asks what to do with names that already exist, then calls proceed({name: (name there, merge)}) with the
+        items to go ahead with. `items`: (name, is it a folder)."""
         client = self.conn.client
         if client is None:
             return
-        run_async(lambda: {e.get("Name") for e in client.call("operations/list", {"fs": rfs(), "remote": dir_path},
-                                                              quiet=True).get("list") or []},
-                  lambda existing: self._ask_conflicts(names, existing, dir_path, proceed),
-                  lambda e: self._ask_conflicts(names, set(), dir_path, proceed))
 
-    def _ask_conflicts(self, names: list[str], existing: set[str], dir_path: str, proceed) -> None:
-        conflicts = [n for n in names if n in existing]
-        allowed = {n for n in names if n not in existing}
-        apply_all = None
-        for name in conflicts:
-            choice = apply_all
+        def ask(entries: list[dict]) -> None:
+            self._ask_conflicts(items, {nfc(e["Name"]): (e["Name"], bool(e.get("IsDir"))) for e in entries if e.get("Name")},
+                                dir_path, can_merge, proceed)
+
+        def on_screen(_e) -> None:
+            node = self.model.find(dir_path)
+            ask([{"Name": c.name, "IsDir": c.is_dir} for c in (node.children if node else None) or []])
+
+        # Always ask the server: the list on screen may be out of date.
+        run_async(lambda: client.call("operations/list", {"fs": rfs(), "remote": dir_path}).get("list") or [],
+                  ask, on_screen)
+
+    def _ask_conflicts(self, items: list[tuple[str, bool]], existing: dict[str, tuple[str, bool]], dir_path: str,
+                       can_merge: bool, proceed) -> None:
+        # (The name as it's written on the server: "ä" can be stored in two ways, and a folder with the other
+        # one would be a second folder.)
+        conflicts = [i for i in items if nfc(i[0]) in existing]
+        allowed = {name: (name, False) for name, _ in items if nfc(name) not in existing}
+        # Separate, so that replacing all files doesn't replace folders that should be merged.
+        for_all: dict[bool, str] = {}
+        place = "the server’s top folder" if not dir_path else f"“{rname(dir_path)}”"
+        for name, is_dir in conflicts:
+            there, there_is_dir = existing[nfc(name)]
+            merges = can_merge and is_dir and there_is_dir
+            choice = for_all.get(merges)
             if choice is None:
                 box = QMessageBox(QMessageBox.Question, "Item exists",
-                                  f"An item named “{name}” already exists in {self._folder_label(dir_path)}.",
+                                  f"{'A folder' if merges else 'An item'} named “{name}” already exists in {place}.",
                                   parent=self)
-                box.setInformativeText("Replacing it overwrites the existing file. Folders are merged, "
-                                       "replacing files with the same name.")
-                replace = box.addButton("Replace", QMessageBox.DestructiveRole)
-                skip = box.addButton("Skip", QMessageBox.RejectRole)
-                box.addButton("Stop", QMessageBox.NoRole)
-                box.setDefaultButton(skip)
-                cb = None
+                box.setInformativeText(
+                    "Merge copies only the files that aren’t there yet, and then checks that all of them are there. "
+                    "Replace also overwrites the files that are there. Nothing is deleted." if merges else
+                    "Replacing it overwrites the existing file. Folders are merged, replacing files with the same name.")
+                buttons = {}
+                if merges:
+                    buttons[box.addButton("Merge", QMessageBox.AcceptRole)] = "merge"
+                buttons[box.addButton("Replace", QMessageBox.DestructiveRole)] = "replace"
+                skip = box.addButton("Skip", QMessageBox.ActionRole)
+                buttons[skip] = "skip"
+                stop = box.addButton("Stop", QMessageBox.RejectRole)
+                box.setDefaultButton(next(iter(buttons)) if merges else skip)
+                box.setEscapeButton(stop)
+                to_all = QCheckBox("Apply to all", box)     # (in a variable, see download())
                 if len(conflicts) > 1:
-                    cb = QCheckBox("Apply to all")
-                    box.setCheckBox(cb)
+                    box.setCheckBox(to_all)
+                else:
+                    to_all.hide()
                 box.exec()
-                clicked = box.clickedButton()
-                choice = "replace" if clicked is replace else "skip" if clicked is skip else "stop"
-                if cb is not None and cb.isChecked():
-                    apply_all = choice
-            if choice == "replace":
-                allowed.add(name)
-            elif choice == "stop":
+                choice = buttons.get(box.clickedButton(), "stop")
+                if to_all.isChecked():
+                    for_all[merges] = choice
+                    if choice != "merge":
+                        for_all.setdefault(not merges, choice)
+            if choice == "stop":
                 return
+            if choice != "skip":
+                allowed[name] = (there, choice == "merge")
         proceed(allowed)
 
-    def _error(self, title: str, e: Exception) -> None:
+    def _error(self, title: str, e: Exception | str) -> None:
         applog.log.error(f"{title}: {e}")
         QMessageBox.warning(self, title, str(e))

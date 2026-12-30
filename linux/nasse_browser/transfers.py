@@ -13,18 +13,24 @@ from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QProgress
                                QScrollArea, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from . import applog
+from .checks import (BOTH, OFFLINE, STOPPED, UNAVAILABLE, UNKNOWN, Checksums, CopiedFile, Copies, filter_rule, list_differences,
+                     local_files, modified, server_files, symbolic_links)
 from .connection import Connection
+from .dsm import Stopped
+from .foldersizes import FolderSizes
 from .httpdownload import HTTPDownload, NetworkError, discard_partial
 from .icons import file_icon, theme_icon
 from .rclone import RcError, tidy
 from .settings import Settings
 from .streamrelay import StreamRelay
-from .util import (fmt_bytes, fmt_bytes_fixed, fmt_duration_fixed, fmt_speed_fixed, on_main, rdisplay,
-                   reveal_in_file_manager, rname, run_async, with_port)
+from .util import (Cancel, fmt_bytes, fmt_bytes_fixed, fmt_count, fmt_duration, fmt_duration_fixed, fmt_speed_fixed,
+                   in_parallel, nfc, on_main, rdisplay, reveal_in_file_manager, rfs, rname, run_async, run_thread, rwithin,
+                   tilde, with_port)
 
 UPLOAD, DOWNLOAD, MOVE, COPY = "upload", "download", "move", "copy"
 STREAM = "stream"       # a file playing in a media player: it runs while the player reads
 RUNNING, WAITING, COMPLETED, CANCELLED, FAILED = "running", "waiting", "completed", "cancelled", "failed"
+VERIFYING = "verifying"     # copied; the copy is being compared with the original
 _VERBS = {UPLOAD: "Upload", DOWNLOAD: "Download", MOVE: "Move", COPY: "Copy", STREAM: "Stream"}
 # How long a player may have no connection open before its stream counts as finished:
 CONNECT_LIMIT = 120     # starting, or reconnecting after a reset (players first use up what they have buffered)
@@ -33,7 +39,7 @@ CLOSED_LIMIT = 10       # after it closed the file (some players pause between r
 
 class Transfer:
     def __init__(self, kind: str, name: str, is_folder: bool, source: str, destination: str,
-                 local_path: Path | None, engine: tuple) -> None:
+                 local_path: Path | None, engine: tuple, is_preview: bool = False) -> None:
         self.id = uuid.uuid4().hex
         self.kind, self.name, self.is_folder = kind, name, is_folder
         self.source, self.destination, self.local_path = source, destination, local_path
@@ -58,6 +64,30 @@ class Transfer:
         self.last_progress = time.monotonic()
         self._sample: tuple[float, int] | None = None
         self.callbacks: list = []       # fn(ok: bool) after each outcome
+        self.is_preview = is_preview    # downloaded to a temporary folder for a space-bar preview
+        self.remove_when_stopped = False
+        self.run_number = 0             # changes with every run
+        self.run_started = time.time()
+        # Comparing the copy with the original afterwards.
+        self.copies: Copies | None = None       # (None for moves: then the original is gone)
+        self.copied: float | None = None        # when everything was copied (None: it has to be done, or done again)
+        self.announced = False                  # the callbacks have run already, before verifying
+        self.verify_cancel: Cancel | None = None
+        self.checking_list = False              # folders: comparing which files are there
+        self.is_complete = False                # folders: all files are there, with the right size
+        # Symbolic links in an uploaded folder; those are never copied. When a download is merged: those
+        # that were on this computer, which it doesn't look behind.
+        self.skipped_links = 0
+        self.verified: set[CopiedFile] = set()  # already compared, and the same
+        self.different: list[str] = []          # not the same: only these are copied again
+        self.verified_files = self.files_to_verify = self.verified_bytes = self.bytes_to_verify = 0
+        self.is_verified = False                # compared, and all the same
+        self.not_verified = ""                  # copied, but why it couldn't be compared
+        # Merging: the files that weren't there before, which are the ones it copies (None: not known yet),
+        # and those that were there and aren't the same. The latter are left alone.
+        self.added: set[str] | None = None
+        self.looking_for_missing = False
+        self.existing_differ: list[str] = []
         # Streams. The relay stays open after the stream goes idle, so pressing play again in the
         # player just works.
         self.relay: StreamRelay | None = None
@@ -80,7 +110,36 @@ class Transfer:
 
     @property
     def active(self) -> bool:
-        return self.status in (RUNNING, WAITING)
+        return self.status in (RUNNING, WAITING, VERIFYING)
+
+    @property
+    def is_folder_copy(self) -> bool:
+        """Afterwards the original is still there to compare with (not so for moves)."""
+        return self.is_folder and self.kind in (UPLOAD, DOWNLOAD, COPY)
+
+    @property
+    def adds_only(self) -> bool:
+        """Only adds files that aren't there yet ("Merge"). Those that are may differ."""
+        return self.engine[0] == "job" and bool((self.engine[2].get("_config") or {}).get("IgnoreExisting"))
+
+    @property
+    def needs_attention(self) -> bool:
+        """Done, but there's something to look at."""
+        return bool(self.not_verified or self.existing_differ)
+
+    @property
+    def server_paths(self) -> list[str]:
+        """What it copies to or from on the server."""
+        if self.is_http:
+            return [] if self.is_preview else [self.engine[1]]
+        if self.is_stream:
+            return []
+        params, out = self.engine[2], []
+        for side in ("dst",) if self.kind == COPY else ("src", "dst"):
+            fs = params.get(side + "Fs") or ""
+            if fs.startswith(rfs()):
+                out.append("/".join(p for p in (fs[len(rfs()):], params.get(side + "Remote")) if p))
+        return out
 
     @property
     def can_resume(self) -> bool:
@@ -98,6 +157,11 @@ class Transfer:
         self.speed, self.eta, self.current_file, self.finished = 0.0, None, None, None
         self.last_progress = time.monotonic()
         self._sample = None
+        self.run_number += 1
+        self.run_started = time.time()
+        self.copied, self.announced = None, False
+        self.is_verified = self.is_complete = self.looking_for_missing = self.checking_list = False
+        self.not_verified, self.existing_differ = "", []
         if not self.is_http:  # a re-run rclone job reports only the work that is left
             self.bytes = self.total = self.files_done = self.files_total = 0
 
@@ -142,6 +206,9 @@ class Transfer:
 
     @property
     def fraction(self) -> float | None:
+        if self.status == VERIFYING:        # (how far a single file is, the server doesn't tell)
+            return min(1.0, self.verified_bytes / self.bytes_to_verify) \
+                if self.files_to_verify > 1 and self.bytes_to_verify > 0 else None
         return min(1.0, self.bytes / self.total) if self.total > 0 else None
 
 
@@ -153,9 +220,9 @@ class TransferManager(QObject):
     show_window = Signal()
     connection_restored = Signal()
 
-    def __init__(self, conn: Connection, settings: Settings) -> None:
+    def __init__(self, conn: Connection, settings: Settings, sizes: FolderSizes, checksums: Checksums) -> None:
         super().__init__()
-        self.conn, self.settings = conn, settings
+        self.conn, self.settings, self.sizes, self.checksums = conn, settings, sizes, checksums
         self.transfers: list[Transfer] = []
         self.waiting_for_connection = False
         self._poll = QTimer(self)
@@ -168,7 +235,7 @@ class TransferManager(QObject):
         self._streams_updated = time.monotonic()
         conn.server_unreachable.connect(self._pause_stalled)
         conn.data_flowing = self.moving_data
-        conn.active_transfers = lambda: self.active_count
+        conn.active_transfers = lambda: sum(1 for t in self.transfers if t.active and not (t.is_stream or t.is_preview))
         conn.cancel_transfers = self.cancel_all
 
     # ---------------------------------------------------------------- totals
@@ -202,34 +269,52 @@ class TransferManager(QObject):
         return sum(t.speed for t in self.transfers if t.running and t.kind == UPLOAD)
 
     @property
+    def only_verifying(self) -> bool:
+        """Nothing is moving any more: copies are only being compared."""
+        return any(t.status == VERIFYING for t in self.transfers) and not any(t.running for t in self.transfers)
+
+    @property
     def transferring_data(self) -> bool:
         return any(t.running and t.kind in (DOWNLOAD, UPLOAD) for t in self.transfers)
 
     # ---------------------------------------------------------------- starting
 
     def start_job(self, kind: str, name: str, is_folder: bool, source: str, destination: str,
-                  method: str, params: dict, local_path: Path | None = None, on_finish=None) -> Transfer:
-        return self._add(Transfer(kind, name, is_folder, source, destination, local_path,
-                                  ("job", method, params)), on_finish)
+                  method: str, params: dict, local_path: Path | None = None, on_finish=None,
+                  copies: Copies | None = None, quietly: bool = False, is_preview: bool = False) -> Transfer:
+        """`copies`: what to compare afterwards. `quietly`: doesn't open the Transfers window."""
+        t = Transfer(kind, name, is_folder, source, destination, local_path, ("job", method, params), is_preview)
+        t.copies = copies
+        return self._add(t, on_finish, quietly)
 
-    def start_file_download(self, remote_path: str, dest: Path, on_finish=None) -> Transfer:
+    def start_file_download(self, remote_path: str, dest: Path, on_finish=None, copies: Copies | None = None,
+                            quietly: bool = False, is_preview: bool = False) -> Transfer:
         """Single file to exactly `dest`, resumable byte by byte. Falls back to an rclone copy
         job if this rclone can't stream (older than 1.70)."""
+        destination = "Preview" if is_preview else tilde(dest)
         if not self.conn.streaming_supported:
-            return self.start_job(DOWNLOAD, rname(remote_path), False, rdisplay(remote_path), str(dest),
+            return self.start_job(DOWNLOAD, rname(remote_path), False, rdisplay(remote_path), destination,
                                   "operations/copyfile",
-                                  {"srcFs": "nas:", "srcRemote": remote_path, "dstFs": str(dest.parent),
-                                   "dstRemote": dest.name}, local_path=dest, on_finish=on_finish)
-        return self._add(Transfer(DOWNLOAD, rname(remote_path), False, rdisplay(remote_path),
-                                  _home_tilde(dest), dest, ("http", remote_path)), on_finish)
+                                  {"srcFs": rfs(), "srcRemote": remote_path, "dstFs": str(dest.parent),
+                                   "dstRemote": dest.name}, dest, on_finish, copies, quietly, is_preview)
+        t = Transfer(DOWNLOAD, rname(remote_path), False, rdisplay(remote_path), destination, dest,
+                     ("http", remote_path), is_preview)
+        t.copies = copies
+        return self._add(t, on_finish, quietly)
 
-    def _add(self, t: Transfer, on_finish) -> Transfer:
+    def cancel_and_remove(self, t: Transfer) -> None:
+        """For previews that aren't wanted any more."""
+        t.remove_when_stopped = True
+        self.cancel(t)
+
+    def _add(self, t: Transfer, on_finish, quietly: bool = False) -> Transfer:
         if on_finish:
             t.callbacks.append(on_finish)
         self.transfers.insert(0, t)
         applog.log.info(f"{t.describe()}: started")
         self.added.emit(t)
-        if self.settings.get("auto_show_transfers") and t.kind != MOVE:
+        # (A preview's window would take the keyboard away from the list.)
+        if self.settings.get("auto_show_transfers") and t.kind != MOVE and not t.is_preview and not quietly:
             self.show_window.emit()
         self._run(t)
         return t
@@ -350,8 +435,12 @@ class TransferManager(QObject):
         if t.is_stream:
             self._open_streams([t], t.engine[2])       # a failure shows in the list
             return
+        if t.copied is not None:            # only the comparison was interrupted
+            self._start_verifying(t)
+            return
         t.prepare_run()
         self._changed(t)
+        run = t.run_number
         if t.engine[0] == "job":
             _, method, params = t.engine
             client = self.conn.client
@@ -359,10 +448,30 @@ class TransferManager(QObject):
                 self._handle_failure(t, "Not connected to rclone.")
                 return
 
+            looks_first = t.adds_only and t.added is None
+            t.looking_for_missing = looks_first
+
+            def not_wanted() -> bool:
+                return t.run_number != run or not t.running or t.cancel_requested or t.restart_requested
+
             def start():
-                return client.call(method, {**params, "_async": True})
+                if looks_first:
+                    t.added = {nfc(n) for n in list_differences(params, client, not_wanted)[0]}
+                    t.looking_for_missing = False
+                    if not_wanted():
+                        raise Stopped()
+                p = {**params, "_async": True}
+                if t.different:
+                    # Damaged copies can have the right size, and then rclone would skip them.
+                    p["_config"] = {"IgnoreTimes": True}
+                    if t.is_folder:
+                        p["_filter"] = {"IncludeRule": [filter_rule(n) for n in t.different]}
+                return client.call(method, p)
 
             def started(r):
+                if t.run_number != run or not t.running:       # waiting for the connection meanwhile
+                    run_async(lambda: client.call("job/stop", {"jobid": r.get("jobid")}, quiet=True))
+                    return
                 t.job_id = r.get("jobid")
                 if t.cancel_requested or t.restart_requested:
                     run_async(lambda: client.call("job/stop", {"jobid": t.job_id}, quiet=True))
@@ -370,7 +479,15 @@ class TransferManager(QObject):
                 # Check once right away: server-side moves often finish within milliseconds.
                 QTimer.singleShot(100, lambda: t.running and not t.polling and t.job_id and self._poll_job(t))
 
-            run_async(start, started, lambda e: self._handle_failure(t, str(e)))
+            def failed(e):
+                if t.run_number != run or not t.running:
+                    return
+                if t.restart_requested and not t.cancel_requested:
+                    self._rerun(t)
+                else:
+                    self._handle_failure(t, str(e))
+
+            (run_thread if looks_first else run_async)(start, started, failed)
         else:
             remote_path = t.engine[1]
 
@@ -402,8 +519,10 @@ class TransferManager(QObject):
             self._enter_waiting(t, "Connection lost")
         elif t.restart_requested and not t.cancel_requested:
             self._rerun(t)
+        elif t.remove_when_stopped:         # not wanted any more, even if it just finished
+            self._finish(t, CANCELLED)
         elif err is None:
-            self._finish(t, COMPLETED)
+            self._copy_finished(t)
         elif t.cancel_requested:
             self._finish(t, CANCELLED)
         elif isinstance(err, NetworkError) and t.auto_retries < 3:
@@ -415,7 +534,10 @@ class TransferManager(QObject):
     # ---------------------------------------------------------------- control
 
     def cancel(self, t: Transfer) -> None:
-        if t.status == WAITING:
+        if t.status == VERIFYING or (t.status == WAITING and t.copied is not None):
+            t.not_verified = "stopped"
+            self._finish(t, COMPLETED)          # the copying itself is done
+        elif t.status == WAITING:
             self._finish(t, CANCELLED)
         elif t.running and t.is_stream:
             self._close_relay(t)
@@ -460,7 +582,7 @@ class TransferManager(QObject):
             self._rerun(t)
 
     def _rerun(self, t: Transfer) -> None:
-        if t.kind in (MOVE, COPY) and self.settings.get("read_only"):
+        if t.kind in (MOVE, COPY) and t.copied is None and self.settings.get("read_only"):
             message = "Read-only mode is on, so this can’t continue. Turn it off in Settings → Browser, then resume."
             if t.active:
                 self._finish(t, FAILED, message)
@@ -490,7 +612,7 @@ class TransferManager(QObject):
             self.remove(t)
 
     def remove_completed(self) -> None:
-        for t in [t for t in self.transfers if t.status == COMPLETED]:
+        for t in [t for t in self.transfers if t.status == COMPLETED and not t.needs_attention]:
             self.remove(t)
 
     def _discard_partial(self, t: Transfer) -> None:
@@ -524,8 +646,10 @@ class TransferManager(QObject):
         run_async(self.conn.probe, checked, lambda e: checked(None))
 
     def _enter_waiting(self, t: Transfer, message: str) -> None:
-        if not t.running:
+        if not t.running and t.status != VERIFYING:
             return
+        if t.verify_cancel:
+            t.verify_cancel.set()
         t.status, t.error, t.speed, t.eta = WAITING, message, 0.0, None
         self._changed(t)
         self._start_monitor()
@@ -550,6 +674,9 @@ class TransferManager(QObject):
                 self._stop_job(t)
                 if t.http is None and t.job_id is None:
                     self._enter_waiting(t, "Connection lost")
+        for t in self.transfers:
+            if t.status == VERIFYING and t.checking_list:
+                self._enter_waiting(t, "Connection lost")
 
     def _start_monitor(self) -> None:
         self.waiting_for_connection = True
@@ -632,8 +759,10 @@ class TransferManager(QObject):
             if not status.get("finished"):
                 self._changed(t)
                 return
-            if status.get("success"):
-                self._finish(t, COMPLETED)
+            if t.remove_when_stopped:
+                self._finish(t, CANCELLED)
+            elif status.get("success"):
+                self._copy_finished(t)
             elif t.paused_for_connection and not t.cancel_requested:
                 self._enter_waiting(t, "Connection lost")
             elif t.restart_requested and not t.cancel_requested:
@@ -651,6 +780,291 @@ class TransferManager(QObject):
 
         run_async(fetch, done, failed)
 
+    # ---------------------------------------------------------------- comparing copies with the originals
+
+    def _copy_finished(self, t: Transfer) -> None:
+        self.sizes.touched(t.server_paths)
+        if not (self._compares_lists(t) or self._compares_checksums(t)):
+            self._finish(t, COMPLETED)
+            return
+        t.copied, t.different = time.time(), []
+        # The files are there: show them in the browser. (Of a folder download, first check that they are.)
+        if t.kind != DOWNLOAD or not self._compares_lists(t):
+            self._announce(t)
+        self._start_verifying(t)
+
+    @staticmethod
+    def _announce(t: Transfer) -> None:
+        if not t.announced:
+            t.announced = True
+            for cb in list(t.callbacks):
+                cb(True)
+
+    def _compares_lists(self, t: Transfer) -> bool:
+        return t.is_folder_copy and (t.adds_only or self.settings.get("verify_folders"))
+
+    def _compares_checksums(self, t: Transfer) -> bool:
+        return t.copies is not None and self.settings.get("verify_transfers")
+
+    def _start_verifying(self, t: Transfer) -> None:
+        t.cancel_requested = t.restart_requested = t.paused_for_connection = False
+        t.error, t.finished, t.speed, t.eta, t.current_file = "", None, 0.0, None, None
+        t.verified_files = t.files_to_verify = t.verified_bytes = t.bytes_to_verify = 0
+        t.checking_list = self._compares_lists(t)
+        t.status = VERIFYING
+        t.verify_cancel = cancel = Cancel()
+        applog.log.info(f"{t.describe()}: copied, verifying…")
+        self._changed(t)
+        self._totals()
+
+        def crashed(e: Exception) -> None:
+            if self._still_verifying(t, cancel):
+                t.not_verified = str(e) or type(e).__name__
+                self._finish(t, COMPLETED)
+
+        run_thread(lambda: self._verify(t, cancel), None, crashed)
+
+    @staticmethod
+    def _still_verifying(t: Transfer, cancel: Cancel) -> bool:
+        return t.verify_cancel is cancel and not cancel.is_set() and t.status == VERIFYING
+
+    def _verify(self, t: Transfer, cancel: Cancel) -> None:
+        """Runs in a thread of its own; everything it finds is written down in the main thread."""
+
+        def later(fn) -> None:
+            on_main(lambda: self._still_verifying(t, cancel) and fn())
+
+        def end(status: str, not_verified: str = "", message: str = "") -> None:
+            def do():
+                t.not_verified = not_verified
+                self._finish(t, status, message)
+            later(do)
+
+        def offline() -> None:
+            later(lambda: self._enter_waiting(t, "Connection lost"))
+
+        existing_differ: list[str] = []
+        if t.checking_list:
+            result, value, existing_differ = self._compare_lists(t, cancel)
+            if cancel.is_set():
+                return
+            if result == OFFLINE:
+                offline()
+                return
+            if result == "gone":
+                end(COMPLETED, "The copy isn’t there any more. It was moved, renamed or deleted.")
+                return
+            if result == UNKNOWN:
+                end(COMPLETED, f"The list of files couldn’t be compared: {value}")
+                return
+            if result == "missing":
+                def missing(names=value):
+                    t.copied = None
+                    if t.adds_only:         # (merging again would leave incomplete ones as they are)
+                        t.different = names
+                    for name in names[:20]:
+                        applog.log.warn(f"“{name}” in “{t.name}” is missing or incomplete in the copy")
+                    # (Not copied again automatically: someone may have deleted or moved them just now.)
+                    self._finish(t, FAILED, f"“{names[0]}” is missing or incomplete in the copy. Resume copies it again."
+                                 if len(names) == 1 else f"{fmt_count(len(names))} files are missing or incomplete in the "
+                                 f"copy, e.g. “{names[0]}”. Resume copies them again.")
+                later(missing)
+                return
+
+            def complete():
+                t.checking_list, t.is_complete, t.existing_differ = False, True, existing_differ
+                if self._compares_checksums(t):
+                    self._announce(t)
+                self._changed(t)
+            later(complete)
+
+        if not self._compares_checksums(t):
+            end(COMPLETED)
+            return
+        try:
+            files = self._copied_files(t)
+        except RcError as e:
+            if self.conn.probe() is None:
+                offline()
+            else:
+                end(COMPLETED, f"The files couldn’t be listed: {e}")
+            return
+        self._verify_checksums(t, cancel, files, set(existing_differ), later, end, offline)
+
+    def _verify_checksums(self, t: Transfer, cancel: Cancel, files: list[CopiedFile], other_size: set[str],
+                          later, end, offline) -> None:
+        left = [f for f in files if f not in t.verified and f.name not in other_size]
+        total = sum(f.size for f in files)
+
+        def begin():
+            t.files_to_verify, t.verified_files = len(files), len(files) - len(left)
+            t.bytes_to_verify, t.verified_bytes = total, total - sum(f.size for f in left)
+            self._changed(t)
+        later(begin)
+
+        started, added = t.run_started, t.added or set()
+        different: list[str] = []
+        differ_before: list[str] = []       # merging: these were there already
+        unknown: list[tuple[str, str]] = []
+        edited = 0
+        no_more = Cancel(cancel)            # nothing can be compared (now)
+        why: list[tuple] = []
+
+        def handle(f: CopiedFile, result: tuple) -> None:
+            nonlocal edited
+            if result[0] == "same":
+                pass
+            elif result[0] == "different" and t.adds_only and nfc(f.name) not in added:
+                differ_before.append(f.name)
+            elif result[0] == "different":
+                different.append(f.name)
+                edited += result[1]
+                applog.log.add_threadsafe(applog.ERROR, "App", f"The copy “{f.copy.display}” isn’t the same as the original" + (
+                    ", which was changed after the upload began" if result[1] else ": the MD5 checksums differ"))
+            elif result[0] == UNKNOWN:
+                unknown.append((f.name, result[1]))
+                applog.log.add_threadsafe(applog.WARNING, "App", f"“{f.copy.display}” couldn’t be verified: {result[1]}")
+            elif result[0] in (UNAVAILABLE, OFFLINE):
+                why.append(result)
+                no_more.set()
+                return
+            else:
+                return
+
+            def progress():
+                if result[0] == "same":
+                    t.verified.add(f)
+                t.verified_files += 1
+                t.verified_bytes += f.size
+                t.current_file = f.name
+                self._changed(t)
+            later(progress)
+
+        in_parallel(left, 3, lambda f: self._check(f, started, no_more), handle, no_more.is_set)
+        if cancel.is_set():
+            return
+        if any(r[0] == OFFLINE for r in why):
+            offline()
+            return
+        if different:
+            verb = {UPLOAD: "uploads", DOWNLOAD: "downloads"}.get(t.kind, "copies")
+            local = t.copies.copy.is_local
+            place = "on this computer" if local else "on the server"
+            if not t.is_folder:
+                what = f"The copy {place} isn’t the same as the original"
+            elif len(different) == 1:
+                what = f"The copy of “{different[0]}” {place} isn’t the same as the original"
+            else:
+                what = f"{len(different)} of {len(files)} copies {place} aren’t the same as the originals"
+            if edited:
+                what += f" ({'' if edited == len(different) else f'{edited} '}changed on this computer after the upload began)"
+
+            def differs():
+                t.copied, t.different = None, different
+                self._finish(t, FAILED, f"{what}. Resume {verb} {'it' if len(different) == 1 else 'them'} again.")
+            later(differs)
+            return
+
+        def same():
+            t.existing_differ = t.existing_differ + sorted(differ_before)
+            if why:
+                t.not_verified = why[0][1]
+            elif unknown:
+                name, reason = unknown[0]
+                t.not_verified = f"{len(unknown)} of {len(files)} files, e.g. “{name}”: {reason}" if t.is_folder else reason
+            else:
+                t.is_verified = bool(files) and not t.existing_differ
+            self._finish(t, COMPLETED)
+        later(same)
+
+    def _compare_lists(self, t: Transfer, cancel: Cancel) -> tuple:
+        """Whether every file of a folder is in the copy, with the same size. (Other files in the copy don't
+        matter.) Returns the result, the names or the reason, and what differed before a merge."""
+        params = t.engine[2]
+        if t.copies and t.copies.original.is_local:
+            t.skipped_links = len(symbolic_links(t.copies.original.path))
+        elif t.adds_only and t.kind == DOWNLOAD:
+            t.skipped_links = len((params.get("_filter") or {}).get("ExcludeRule") or []) // 2     # see download_to()
+        tries = 0
+        while True:
+            try:
+                client = self.conn.client
+                if client is None:
+                    raise RcError("Not connected to rclone.")
+                missing, differ = list_differences(params, client, cancel.is_set)
+                before: list[str] = []
+                if t.adds_only:
+                    # What was there before the merge may differ, but what it copied may not.
+                    added = t.added or set()
+                    before = sorted(n for n in differ if nfc(n) not in added)
+                    differ = [n for n in differ if nfc(n) in added]
+                missing = sorted(missing + differ)
+                if not missing:
+                    return "complete", None, before
+                if self.conn.probe() is None:
+                    return OFFLINE, None, before
+                if not self._copy_exists(params):
+                    return "gone", None, before
+                return "missing", missing, before
+            except Stopped:
+                return STOPPED, None, []
+            except RcError as e:
+                if self.conn.probe() is None:
+                    return OFFLINE, None, []
+                tries += 1
+                if tries > 2:
+                    return UNKNOWN, str(e), []
+                if cancel.wait(2):
+                    return STOPPED, None, []
+
+    def _copy_exists(self, params: dict) -> bool:
+        copy, client = params.get("dstFs") or "", self.conn.client
+        if not copy.startswith(rfs()):
+            return Path(copy).exists()
+        try:
+            return client is None or bool(client.call(
+                "operations/stat", {"fs": rfs(), "remote": copy[len(rfs()):]}, quiet=True).get("item"))
+        except RcError:
+            return True
+
+    def _copied_files(self, t: Transfer) -> list[CopiedFile]:
+        c = t.copies
+        if not t.is_folder:
+            # (If the file is gone, reading it fails later with a clear message.)
+            local = c.original if c.original.is_local else c.copy if c.copy.is_local else None
+            try:
+                size = Path(local.path).stat().st_size if local else t.total
+            except OSError:
+                size = t.total
+            date = modified(c.original.path) if c.original.is_local else None
+            return [CopiedFile(t.name, c.original, c.copy, size, date or 0)]
+        if c.original.is_local:
+            files = local_files(c.original.path, c.copy)
+        else:
+            client = self.conn.client
+            if client is None:
+                raise RcError("Not connected to rclone.")
+            files = server_files(client, c.original.path, c.copy)
+            if t.adds_only and c.copy.is_local:
+                # What's behind a symbolic link on this computer was skipped.
+                links = {nfc(name) for name in symbolic_links(c.copy.path)}
+                files = [f for f in files if not any(rwithin(nfc(f.name), link) for link in links)]
+        return files if c.only is None else [f for f in files if nfc(f.name) in c.only]
+
+    def _check(self, f: CopiedFile, started: float, cancel: Cancel) -> tuple:
+        copy_date = modified(f.copy.path) if f.copy.is_local else None
+        result = self.checksums.pair(f.original, f.copy, f.size, cancel)
+        if result[0] != BOTH:
+            return result
+        if result[1] == result[2]:
+            return ("same",)
+        if f.original.is_local:
+            return "different", f.modified > started or modified(f.original.path) != f.modified
+        # A download may be open in an app already: copying it again would lose what was changed.
+        if f.copy.is_local and (modified(f.copy.path) != copy_date or (copy_date or 0) > started):
+            return UNKNOWN, "It was changed on this computer after the download."
+        return "different", False
+
     # ---------------------------------------------------------------- finishing
 
     def _finish(self, t: Transfer, status: str, message: str = "") -> None:
@@ -658,14 +1072,23 @@ class TransferManager(QObject):
             return
         t.status, t.finished = status, time.time()
         t.speed, t.eta, t.current_file = 0.0, None, None
+        if t.verify_cancel:
+            t.verify_cancel.set()
+        if t.copied is None:
+            self.sizes.touched(t.server_paths)      # some of it may have been copied
         if status == COMPLETED:
             t.error = ""
             if t.total:
                 t.bytes = t.total
             if t.files_total:
                 t.files_done = t.files_total
-            applog.log.info(f"{t.describe()}: done" + (f" ({fmt_bytes(t.total)})" if t.total else ""))
-            if self.settings.get("auto_remove_completed"):
+            applog.log.info(f"{t.describe()}: done" + (f" ({fmt_bytes(t.total)})" if t.total else "")
+                            + (", all files copied" if t.is_complete else "") + (", verified" if t.is_verified else ""))
+            for name in t.existing_differ[:20]:
+                applog.log.warn(f"“{name}” in “{t.name}” was there before the merge and is different. It was left alone.")
+            if t.not_verified:
+                applog.log.warn(f"{t.describe()}: not verified: {t.not_verified}")
+            if self.settings.get("auto_remove_completed") and not t.needs_attention:
                 QTimer.singleShot(1500, lambda: t.status == COMPLETED and t in self.transfers and self.remove(t))
         elif status == CANCELLED:
             applog.log.info(f"{t.describe()}: stopped")
@@ -673,8 +1096,11 @@ class TransferManager(QObject):
             t.error = message
             applog.log.error(f"{t.describe()}: failed: {message}")
         self._changed(t)
-        for cb in list(t.callbacks):  # e.g. refresh the browser; a resumed transfer runs them again
-            cb(status == COMPLETED)
+        if not t.announced:
+            for cb in list(t.callbacks):  # e.g. refresh the browser; a resumed transfer runs them again
+                cb(status == COMPLETED)
+        if t.remove_when_stopped and status != COMPLETED and t in self.transfers:
+            self.remove(t)
         self.waiting_for_connection = any(x.status == WAITING for x in self.transfers)
         self._totals()
 
@@ -695,12 +1121,6 @@ def player_name(command: list[str]) -> str:
             if part in names:
                 return names[part]
     return words[0] if words else "the player"
-
-
-def _home_tilde(p: Path) -> str:
-    home = str(Path.home())
-    s = str(p)
-    return "~" + s[len(home):] if s.startswith(home) else s
 
 
 # ===================================================================== window
@@ -838,13 +1258,16 @@ class TransferRow(QFrame):
                 self.bar.setValue(int(t.fraction * 1000))
         self.detail.setText(self._detail())
         color = {FAILED: "#dc2626", WAITING: "#d97706"}.get(t.status)
-        if t.running and t.interrupted:
+        if (t.running and t.interrupted) or (t.status == COMPLETED and t.needs_attention):
             color = "#d97706"
         self.detail.setStyleSheet(f"color: {color};" if color else "color: palette(placeholder-text);")
         self.stop_btn.setVisible(active)
-        self.restart_btn.setVisible(active or t.can_resume)
+        self.stop_btn.setToolTip("End the stream" if t.is_stream else "Stop verifying (everything is copied)"
+                                 if t.status == VERIFYING else "Stop")
+        self.restart_btn.setVisible((active and t.status != VERIFYING) or t.can_resume)
         self.restart_btn.setToolTip(self._restart_tip())
-        self.reveal_btn.setVisible(t.status == COMPLETED and t.kind == DOWNLOAD and t.local_path is not None)
+        self.reveal_btn.setVisible(t.status == COMPLETED and t.kind == DOWNLOAD and t.local_path is not None
+                                   and not t.is_preview)
         self.remove_btn.setVisible(not active)
 
     def _restart_tip(self) -> str:
@@ -882,9 +1305,27 @@ class TransferRow(QFrame):
         t = self.t
         if t.is_stream:
             return self._stream_detail()
+        if t.is_preview and t.status == RUNNING:
+            s = f"Opening for preview in {fmt_duration(max(1, t.eta))}" if t.eta is not None and t.speed > 0 else \
+                "Opening for preview…"
+            if t.total > 0:
+                s += f" · {fmt_bytes_fixed(t.bytes)} of {fmt_bytes_fixed(t.total)}"
+            return s + (f" · {fmt_speed_fixed(t.speed)}" if t.speed > 0 else "")
+        if t.is_preview and t.status == COMPLETED:
+            return f"Opened for preview · {fmt_bytes_fixed(t.total)} · deleted when you quit nasse-browser"
+        if t.status == VERIFYING:
+            if t.checking_list:
+                return "Verifying… · Checking that all files " + ("are there" if t.adds_only else "were copied")
+            s = "Verifying…"
+            if t.is_folder and t.files_to_verify > 0:
+                s += f" · {t.verified_files} of {t.files_to_verify} files" + (f"\n{t.current_file}" if t.current_file else "")
+            elif t.total > 0:
+                s += f" · {fmt_bytes_fixed(t.total)} copied"
+            return s
         if t.status == RUNNING:
             parts = [f"{fmt_bytes_fixed(t.bytes)} of {fmt_bytes_fixed(t.total)}" if t.total > 0
-                     else ("Moving…" if t.kind == MOVE else "Preparing…")]
+                     else ("Moving…" if t.kind == MOVE else "Looking for missing files…" if t.looking_for_missing
+                           else "Preparing…")]
             if t.speed > 0:
                 parts.append(fmt_speed_fixed(t.speed))
             if t.eta:
@@ -901,15 +1342,31 @@ class TransferRow(QFrame):
             return "Connection lost. Resumes automatically when the server is reachable." + \
                 (f" ({fmt_bytes_fixed(t.bytes)} done)" if t.bytes > 0 else "")
         if t.status == COMPLETED:
-            elapsed = (t.finished or time.time()) - t.started
+            elapsed = (t.copied or t.finished or time.time()) - t.started
             s = "Moved" if t.kind == MOVE else "Done"
             if t.total > 0:
                 s += f" · {fmt_bytes_fixed(t.total)}"
             if t.is_folder and t.files_total > 0:
-                s += f" · {t.files_total} files"
+                s += f" · {fmt_count(t.files_total, 'file')}"
             s += f" in {fmt_duration_fixed(elapsed)}"
             if t.total > 0 and elapsed > 0:
                 s += f" · {fmt_speed_fixed(t.total / elapsed)} average"
+            if t.is_complete:
+                s += " · all files are there" if t.adds_only else " · all files copied"
+            if t.is_verified:
+                s += " and verified" if t.is_complete else " · verified"
+            if t.skipped_links:
+                n = t.skipped_links
+                s += f"\n{fmt_count(n, 'symbolic link')} " + (
+                    "in the folder on this computer skipped" if t.kind == DOWNLOAD else "wasn’t copied" if n == 1
+                    else "weren’t copied")
+            if len(t.existing_differ) == 1:
+                s += f"\n“{t.existing_differ[0]}” was there already and is different. It was left alone."
+            elif t.existing_differ:
+                s += (f"\n{fmt_count(len(t.existing_differ))} files were there already and are different, e.g. "
+                      f"“{t.existing_differ[0]}”. They were left alone.")
+            if t.not_verified:
+                s += f"\nNot verified: {t.not_verified}"
             return s
         if t.status == CANCELLED:
             return "Stopped" + (f" after {fmt_bytes_fixed(t.bytes)}" if t.bytes > 0 else "") + " · can be resumed"
@@ -1012,6 +1469,8 @@ class TransfersWindow(QWidget):
         active = self.m.active_count + self.m.stream_count
         if self.m.waiting_for_connection:
             self.summary.setText("Waiting for connection…")
+        elif self.m.only_verifying:
+            self.summary.setText(f"{active} active · verifying")
         elif active:
             self.summary.setText(f"{active} active · {fmt_speed_fixed(self.m.total_speed)}")
         else:
