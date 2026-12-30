@@ -458,7 +458,7 @@ final class VPNManager: ObservableObject {
         p.standardError = err
         p.standardInput = inp
         do { try p.run() } catch { return RunResult(status: -1, out: "", err: error.localizedDescription) }
-        if let stdin { inp.fileHandleForWriting.write(Data(stdin.utf8)) }
+        if let stdin { inp.fileHandleForWriting.writeIgnoringClosedPipe(stdin) }
         try? inp.fileHandleForWriting.close()
         let o = out.fileHandleForReading.readDataToEndOfFile()
         let e = err.fileHandleForReading.readDataToEndOfFile()

@@ -13,6 +13,10 @@ final class ManagementClient: @unchecked Sendable {
     init?(path: String) {
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { return nil }
+        // openvpn can exit at any moment (e.g. after a refused login). Without this, sending to it
+        // then would end the whole app (SIGPIPE), without even a crash report.
+        var on: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)

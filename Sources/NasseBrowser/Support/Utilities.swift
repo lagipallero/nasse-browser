@@ -222,12 +222,18 @@ enum Keychain {
             _ = run(["delete-generic-password", "-s", service, "-a", account])
             return
         }
-        // -w as the last argument makes the tool read the password (twice) from stdin,
-        // so it never appears in the process list.
-        let encoded = Data(password.utf8).base64EncodedString()
-        _ = run(["add-generic-password", "-U", "-s", service, "-a", account,
-                 "-l", "nasse-browser WebDAV password", "-w"],
-                stdin: "\(encoded)\n\(encoded)\n")
+        add(password, service: service, account: account, label: "nasse-browser WebDAV password")
+    }
+
+    /// The whole command goes in through stdin, so the secret never appears in the process list.
+    /// (Not with "-w" as the last argument, which asks for it: that cuts it off at 128 characters.)
+    private static func add(_ value: String, service: String, account: String, label: String) {
+        let encoded = Data(value.utf8).base64EncodedString()
+        guard encoded.count <= 3000,               // the tool reads lines of up to 4096
+              run(["-i"], stdin: "add-generic-password -U -s \"\(service)\" -a \"\(account)\" -l \"\(label)\" -w \"\(encoded)\"\n") != nil else {
+            Task { @MainActor in AppLog.shared.add(.error, .app, "Could not save “\(account)” in the Keychain") }
+            return
+        }
     }
 
     /// Other secrets (the VPN login), stored the same way under their own account name.
@@ -242,9 +248,7 @@ enum Keychain {
             _ = run(["delete-generic-password", "-s", "nasse-browser.secrets", "-a", account])
             return
         }
-        let encoded = Data(value.utf8).base64EncodedString()
-        _ = run(["add-generic-password", "-U", "-s", "nasse-browser.secrets", "-a", account,
-                 "-l", "nasse-browser \(account)", "-w"], stdin: "\(encoded)\n\(encoded)\n")
+        add(value, service: "nasse-browser.secrets", account: account, label: "nasse-browser \(account)")
     }
 
     private static func readLegacyPassword() -> String {
@@ -272,12 +276,21 @@ enum Keychain {
         let input = Pipe()
         p.standardInput = input
         do { try p.run() } catch { return nil }
-        if let stdin { input.fileHandleForWriting.write(Data(stdin.utf8)) }
+        if let stdin { input.fileHandleForWriting.writeIgnoringClosedPipe(stdin) }
         try? input.fileHandleForWriting.close()
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+}
+
+extension FileHandle {
+    /// For a tool's stdin: if the tool has already exited, nothing happens. (A plain write would end
+    /// the app then.)
+    func writeIgnoringClosedPipe(_ text: String) {
+        _ = fcntl(fileDescriptor, F_SETNOSIGPIPE, 1)
+        try? write(contentsOf: Data(text.utf8))
     }
 }
 
