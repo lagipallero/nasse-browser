@@ -62,9 +62,13 @@ if security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGN_ID\""; t
     codesign --force --sign "$SIGN_ID" "$APP/Contents/MacOS/vpn-helper"
     codesign --force --sign "$SIGN_ID" "$APP"
 else
-    codesign --force --deep --sign - "$APP"
+    echo "\"$SIGN_ID\" is missing from the keychain. \"Check for Updates…\" only installs releases signed with it."
+    exit 1
 fi
-codesign --verify --strict "$APP"
+# The same check the app makes before it installs an update.
+REQUIREMENT="$(sed -n 's/.*static let requirement = #"\(.*\)"#$/\1/p' Sources/NasseBrowser/Update/UpdatePackage.swift)"
+[ -n "$REQUIREMENT" ] || { echo "No signing requirement found in UpdatePackage.swift"; exit 1; }
+codesign --verify --deep --strict -R="$REQUIREMENT" "$APP"
 ditto -c -k --keepParent "$APP" "$OUT/nasse-browser-$VERSION-macos-universal.zip"
 rm -rf "$APP"
 echo "macOS: $(lipo -archs "$TMP/rclone" | tr ' ' '+') app and rclone"

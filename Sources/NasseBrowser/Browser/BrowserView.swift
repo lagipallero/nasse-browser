@@ -452,6 +452,25 @@ struct ToolbarSearchField: NSViewRepresentable {
     }
 }
 
+/// The standard About window, with a line about who made the app.
+@MainActor
+enum AboutPanel {
+    static func show() {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let base: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: style,
+        ]
+        let credits = NSMutableAttributedString(string: "made with love, by ", attributes: base)
+        credits.append(NSAttributedString(string: "lagipallero", attributes: base.merging(
+            [.link: URL(string: "https://github.com/lagipallero")!]) { $1 }))
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+        NSApp.activate()
+    }
+}
+
 struct BrowserCommands: Commands {
     @ObservedObject var browser = BrowserController.shared
     @ObservedObject var sharing = SynologySharing.shared
@@ -463,6 +482,10 @@ struct BrowserCommands: Commands {
     @Environment(\.openWindow) var openWindow
 
     var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button("About nasse-browser") { AboutPanel.show() }
+            Button("Check for Updates…") { Updater.shared.check() }
+        }
         CommandGroup(after: .newItem) {
             Button("New Folder") { browser.newFolder() }
                 .keyboardShortcut("n", modifiers: [.command, .shift])

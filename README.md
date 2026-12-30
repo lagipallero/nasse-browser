@@ -30,6 +30,9 @@ Requires macOS 14 or later, on Apple Silicon or Intel.
 2. Open it. The first time, macOS says it can't verify the developer. Go to **System Settings → Privacy & Security**
    and click **Open Anyway**.
 
+Later versions install themselves: choose **nasse-browser → Check for Updates…**. (Versions up to 1.4 don't have this yet:
+replace the app by hand once.)
+
 ### Linux
 
 Requires Python 3.9 or later. In the folder you downloaded the file to, run:

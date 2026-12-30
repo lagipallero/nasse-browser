@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Updater.shared.isRelaunching { return .terminateNow }     // already asked
         // (Nothing is lost if a preview is still downloading.)
         let active = TransferManager.shared.transfers.filter { $0.isActive && !$0.isStream && !$0.isPreview }.count
         guard active > 0 else { return .terminateNow }
