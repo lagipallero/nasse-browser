@@ -108,17 +108,27 @@ final class VPNManager: ObservableObject {
                 checkNote = "; it has no server check"
             }
         }
+        try keep(prepared, text: configText, name: url.lastPathComponent, note: checkNote)
+        return prepared
+    }
+
+    /// The config from a settings file. It has everything in it, and was checked when it was first chosen.
+    func importConfig(text: String, name: String) throws {
+        let prepared = try OpenVPNConfig.prepare(text, baseDirectory: FileManager.default.temporaryDirectory)
+        try keep(prepared, text: prepared.text, name: name, note: prepared.serverCheck == .notMissing ? "" : "; it has no server check")
+    }
+
+    private func keep(_ prepared: OpenVPNConfig.Prepared, text: String, name: String, note: String) throws {
         let dest = Self.configURL
         try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(configText.utf8).write(to: dest, options: .atomic)
+        try Data(text.utf8).write(to: dest, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
-        defaults.set(url.lastPathComponent, forKey: PrefKey.vpnConfigName)
+        defaults.set(name, forKey: PrefKey.vpnConfigName)
         defaults.set(prepared.needsCredentials, forKey: PrefKey.vpnNeedsLogin)
         defaults.set(prepared.needsKeyPassword, forKey: PrefKey.vpnNeedsKeyPassword)
         defaults.set(prepared.remotes.joined(separator: ", "), forKey: PrefKey.vpnRemotes)
-        AppLog.shared.add(.info, .vpn, "Imported VPN config “\(url.lastPathComponent)” (servers: \(prepared.remotes.joined(separator: ", ")))"
-                          + (prepared.removed.isEmpty ? "" : "; removed: \(prepared.removed.joined(separator: "; "))") + checkNote)
-        return prepared
+        AppLog.shared.add(.info, .vpn, "Imported VPN config “\(name)” (servers: \(prepared.remotes.joined(separator: ", ")))"
+                          + (prepared.removed.isEmpty ? "" : "; removed: \(prepared.removed.joined(separator: "; "))") + note)
     }
 
     // MARK: - Helper (one-time setup)
@@ -280,6 +290,13 @@ final class VPNManager: ObservableObject {
         c.send("signal SIGTERM")
         AppLog.shared.add(.info, .vpn, "Disconnecting the VPN")
         startedByUs = false
+    }
+
+    /// Disconnects and waits until the tunnel has closed (a few seconds at most).
+    func disconnectAndWait() async {
+        guard client != nil else { return disconnect() }
+        disconnect()
+        for _ in 0..<50 where client != nil { try? await Task.sleep(nanoseconds: 100_000_000) }
     }
 
     /// For quitting: disconnect if the app started the tunnel and the setting says so.

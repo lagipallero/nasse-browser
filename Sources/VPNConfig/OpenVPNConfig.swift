@@ -290,6 +290,48 @@ public enum OpenVPNConfig {
                         removed: removed, remotes: info.remotes, serverCheck: serverCheck(text))
     }
 
+    // MARK: Sharing a config
+
+    /// The config without a login written into it: <auth-user-pass> becomes a prompt that the app
+    /// answers, and a proxy's login is left out.
+    public static func withoutLogin(_ text: String) -> String {
+        var out: [String] = []
+        var dataBlock: String?
+        for raw in text.components(separatedBy: .newlines) {
+            let isLogin = dataBlock == "auth-user-pass" || dataBlock == "http-proxy-user-pass"
+            if let tag = blockTag(raw) {
+                if let open = dataBlock {
+                    if tag.closing && tag.name == open { dataBlock = nil }
+                } else if !tag.closing && tag.name != "connection" {
+                    dataBlock = tag.name
+                    if tag.name == "auth-user-pass" { out.append("auth-user-pass") }
+                }
+                if !isLogin && dataBlock != "auth-user-pass" && dataBlock != "http-proxy-user-pass" { out.append(raw) }
+                continue
+            }
+            if !isLogin { out.append(raw) }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// False if the config names a certificate or key file instead of containing it.
+    public static func isSelfContained(_ text: String) -> Bool {
+        var dataBlock: String?
+        for raw in text.components(separatedBy: .newlines) {
+            if let tag = blockTag(raw) {
+                if let open = dataBlock {
+                    if tag.closing && tag.name == open { dataBlock = nil }
+                } else if !tag.closing && tag.name != "connection" {
+                    dataBlock = tag.name
+                }
+                continue
+            }
+            guard dataBlock == nil, let line = parse(raw) else { continue }
+            if fileOptions.contains(line.directive), let first = line.args.first, first != "[inline]" { return false }
+        }
+        return true
+    }
+
     // MARK: Server check
 
     public enum ServerCheck: Equatable {

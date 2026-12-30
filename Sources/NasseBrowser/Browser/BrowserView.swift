@@ -46,7 +46,13 @@ struct BrowserView: View {
             if !visible { openWindow(id: "transfers") }
         }
         .onAppear {
-            if app.connection == .notConfigured && !app.settings.isComplete { openSettings() }
+            if app.connection == .notConfigured && !app.settings.isComplete {
+                if UserDefaults.standard.bool(forKey: PrefKey.askedToImport) {
+                    openSettings()
+                } else {
+                    SettingsTransfer.askAtFirstStart { openSettings() }
+                }
+            }
             browser.loadIfNeeded()
         }
     }
@@ -65,6 +71,7 @@ struct BrowserView: View {
                 Text("Enter your server address and login in Settings.")
             } actions: {
                 Button("Open Settings…") { openSettings() }
+                Button("Import Settings…") { SettingsTransfer.chooseAndImport { openSettings() } }
             }
         case .connecting:
             Color.clear   // the splash window shows the progress
@@ -480,11 +487,17 @@ struct BrowserCommands: Commands {
     @AppStorage(PrefKey.showLinkSymbols) var showLinkSymbols = true
     @AppStorage(PrefKey.showHidden) var showHidden = false
     @Environment(\.openWindow) var openWindow
+    @Environment(\.openSettings) var openSettings
 
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
             Button("About nasse-browser") { AboutPanel.show() }
             Button("Check for Updates…") { Updater.shared.check() }
+        }
+        CommandGroup(before: .systemServices) {       // right below Settings…
+            Button("Import Settings…") { SettingsTransfer.chooseAndImport { openSettings() } }
+            Button("Export Settings…") { SettingsTransfer.export() }
+            Divider()
         }
         CommandGroup(after: .newItem) {
             Button("New Folder") { browser.newFolder() }

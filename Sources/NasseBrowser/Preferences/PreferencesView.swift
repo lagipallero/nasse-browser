@@ -71,7 +71,8 @@ final class PreferencesModel: ObservableObject {
         guard loaded else { return }
         saveVPNSecrets()
         saveDSMPassword()
-        if serverChanged {
+        // (After an import the server may turn out to need no login: saving is then enough to connect.)
+        if serverChanged || UserDefaults.standard.bool(forKey: PrefKey.loginMissing) {
             app.save(draft, password: password)
             savedPassword = password
             draft = app.settings

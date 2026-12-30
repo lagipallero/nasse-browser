@@ -76,6 +76,8 @@ struct ServerSettings: Codable, Equatable {
 
 enum PrefKey {
     static let server = "serverSettings"
+    static let loginMissing = "serverLoginMissing"  // imported settings: the login hasn't been entered yet
+    static let askedToImport = "askedToImportSettings"
     static let downloadFolder = "downloadFolder"
     static let transfers = "concurrentTransfers"
     static let autoShowTransfers = "autoShowTransfers"
@@ -215,6 +217,7 @@ final class AppModel: ObservableObject {
         if let data = try? JSONEncoder().encode(s) {
             UserDefaults.standard.set(data, forKey: PrefKey.server)
         }
+        UserDefaults.standard.removeObject(forKey: PrefKey.loginMissing)
         Keychain.savePassword(password)
         SynologySharing.shared.reset()           // checked again once connected
         Task { await connect(password: password) }
@@ -224,6 +227,13 @@ final class AppModel: ObservableObject {
     /// reconnecting) until Connect, a changed server saved in Settings, or the next launch.
     /// Stops running transfers.
     func disconnect() {
+        stopServer()
+        VPNManager.shared.disconnect()
+        connection = .disconnected
+        AppLog.shared.add(.info, .app, "Disconnected from \(settings.url) (and the VPN), as asked. Not reconnecting until you connect again.")
+    }
+
+    private func stopServer() {
         connectAttempt += 1                      // a connection still in progress is dropped
         retryTask?.cancel()
         retryTask = nil
@@ -232,12 +242,23 @@ final class AppModel: ObservableObject {
         TransferManager.shared.cancelAll()
         streamServer = nil
         daemon.stop()
-        VPNManager.shared.disconnect()
-        connection = .disconnected
         SynologySharing.shared.reset()
         serverBusy = false
         latencyMs = nil
-        AppLog.shared.add(.info, .app, "Disconnected from \(settings.url) (and the VPN), as asked. Not reconnecting until you connect again.")
+    }
+
+    /// Before other settings are put in place (imported ones). `connect()` follows.
+    func stop(vpnToo: Bool) async {
+        stopServer()
+        connection = .connecting
+        if vpnToo { await VPNManager.shared.disconnectAndWait() }
+    }
+
+    /// Imported settings. The password in the Keychain is left as it is.
+    func replaceSettings(_ s: ServerSettings, loginMissing: Bool) {
+        settings = s
+        if let data = try? JSONEncoder().encode(s) { UserDefaults.standard.set(data, forKey: PrefKey.server) }
+        UserDefaults.standard.set(loginMissing, forKey: PrefKey.loginMissing)
     }
 
     /// How long the first answer from the server may take before connecting counts as failed.
@@ -258,6 +279,11 @@ final class AppModel: ObservableObject {
         }
         guard settings.isComplete else {
             connection = .notConfigured
+            return
+        }
+        guard !UserDefaults.standard.bool(forKey: PrefKey.loginMissing) else {
+            // Trying without the login would only be refused.
+            connection = .failed("Enter your username and password in Settings → Server.")
             return
         }
         healthTask?.cancel()

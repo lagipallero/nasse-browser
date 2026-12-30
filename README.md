@@ -54,7 +54,8 @@ is downloaded automatically. If something doesn't work, see the [Linux guide](li
 
 ## Get started
 
-Open **Settings**, enter your server's address, username and password, and click **Save**.
+Open **Settings**, enter your server's address, username and password, and click **Save**. (The first time you open the app on
+macOS, it asks whether to import settings from a file instead.)
 
 To share a file or folder from a Synology NAS, right-click it and choose **Share…**. The NAS needs the Synology Drive
 Server package, and the shared folder must be a team folder in the Synology Drive Admin Console. A link symbol marks what
@@ -64,6 +65,10 @@ Links use your VPN server's address; if your NAS has another public address, or 
 
 On macOS, you can hide folders you don't need: right-click one and choose **Hide Folder**. To see hidden items again, choose
 **View → Show Hidden Items** (⇧⌘.). Nothing changes on the server.
+
+On macOS, **nasse-browser → Export Settings…** saves the settings you choose in one file, for a backup or another Mac.
+**Import Settings…** reads it. Your VPN settings with the `.ovpn` file, and your usernames and passwords, are only included if
+you tick them. The `.ovpn` file, usernames and passwords are encrypted with a password you choose.
 
 To use a VPN, choose your `.ovpn` file in **Settings → VPN**, click **Set Up VPN Helper…** once, and turn on
 **Connect to a VPN before connecting to the server**. On macOS, the helper needs OpenVPN from Homebrew: see
