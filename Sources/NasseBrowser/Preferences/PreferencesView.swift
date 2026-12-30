@@ -95,6 +95,8 @@ struct PreferencesView: View {
                 .tabItem { Label("Browser", systemImage: "list.bullet.indent") }
             TransferPreferences()
                 .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
+            ComparePreferences()
+                .tabItem { Label("Compare & Verify", systemImage: "checkmark.circle") }
         }
         .environmentObject(model)
         .onAppear { if !model.isDirty { model.load() } }   // fresh values, unless edits were left unsaved
@@ -794,6 +796,44 @@ struct TransferPreferences: View {
         panel.prompt = "Choose"
         if panel.runModal() == .OK, let url = panel.url {
             downloadFolder = url.path
+        }
+    }
+}
+
+// MARK: - Compare & Verify
+
+struct ComparePreferences: View {
+    @AppStorage(PrefKey.compareNames) private var names = true
+    @AppStorage(PrefKey.compareFolderNames) private var folderNames = true
+    @AppStorage(PrefKey.compareSizes) private var sizes = true
+    @AppStorage(PrefKey.compareContents) private var contents = true
+    @AppStorage(PrefKey.compareDates) private var dates = true
+    @AppStorage(PrefKey.verifyFolders) private var verifyFolders = true
+    @AppStorage(PrefKey.verifyTransfers) private var verify = false
+    @AppStorage(PrefKey.driveEnabled) private var driveEnabled = true
+    @ObservedObject private var sharing = SynologySharing.shared
+
+    private var md5Footer: String {
+        if !driveEnabled { return "MD5 needs the DSM login: turn on “Use Synology Drive” in Settings → Sharing first." }
+        if sharing.status == .notSynology { return "MD5 only works with a Synology NAS, and your server isn’t one." }
+        return "MD5: the NAS and this Mac each calculate a checksum of the file, and nasse-browser compares them. Large files take a while, as both have to read the whole file. Your DSM account needs access to File Station."
+    }
+
+    var body: some View {
+        PrefPage {
+            PrefSection(title: "Compare & Verify window",
+                        footer: "The names are those of the file or folder you compare. What’s inside a folder is always matched by name. Different modified dates are shown, but don’t count as a difference: most servers set them when a file is uploaded.") {
+                Text("Compare:")
+                Toggle("File name", isOn: $names)
+                Toggle("Folder name", isOn: $folderNames)
+                Toggle("Size", isOn: $sizes)
+                Toggle("Contents (MD5)", isOn: $contents)
+                Toggle("Modified date", isOn: $dates)
+            }
+            PrefSection(title: "After transfers", footer: md5Footer + "\n\nAfter merging folders, the app always checks that every file is there. Moving or renaming on the server isn’t verified, and neither are previews and streams.") {
+                Toggle("Check that all files were copied after copying a folder", isOn: $verifyFolders)
+                Toggle("Verify files with MD5 after every upload, download and copy", isOn: $verify)
+            }
         }
     }
 }

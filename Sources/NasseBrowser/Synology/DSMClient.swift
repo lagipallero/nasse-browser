@@ -75,6 +75,7 @@ actor DSMClient {
     private static let filesAPI = "SYNO.SynologyDrive.Files"
     private static let authAPI = "SYNO.API.Auth"
     private static let sharesAPI = "SYNO.FileStation.List"
+    private static let md5API = "SYNO.FileStation.MD5"
 
     private struct API {
         let path: String
@@ -103,7 +104,7 @@ actor DSMClient {
     func discover() async throws -> Bool {
         var c = URLComponents(url: endpoint("entry.cgi"), resolvingAgainstBaseURL: false)!
         c.queryItems = ["api": "SYNO.API.Info", "version": "1", "method": "query",
-                        "query": "\(Self.authAPI),\(Self.driveAPI),\(Self.filesAPI),\(Self.sharesAPI)"].map { URLQueryItem(name: $0, value: $1) }
+                        "query": "\(Self.authAPI),\(Self.driveAPI),\(Self.filesAPI),\(Self.sharesAPI),\(Self.md5API)"].map { URLQueryItem(name: $0, value: $1) }
         let (data, response) = try await http.send(URLRequest(url: c.url!))
         guard response.statusCode == 200,
               let r = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -213,6 +214,66 @@ actor DSMClient {
         }
         guard !volumes.isEmpty else { return nil }
         return Storage(used: volumes.values.reduce(0) { $0 + $1.used }, total: volumes.values.reduce(0) { $0 + $1.total })
+    }
+
+    /// The MD5 checksum of a file, which the NAS calculates itself. `path` starts with a shared folder.
+    /// (In the "File Station API Guide". It needs the right to use File Station.)
+    func md5(of path: String) async throws -> String {
+        guard apis?[Self.md5API] != nil else { throw DSMError.message("File Station isn’t available on this NAS.") }
+        // "ä" can be one character or two (a + ¨). A file that was there before keeps its own way, and
+        // File Station can refuse the one with two ("illegal name"), which is how macOS often writes it.
+        var refused = false
+        for (i, name) in [path, path.precomposedStringWithCanonicalMapping, path.decomposedStringWithCanonicalMapping].enumerated()
+        where i == 0 || !name.utf8.elementsEqual(path.utf8) {
+            do {
+                if let md5 = try await md5IfFound(name) { return md5 }
+            } catch is NameRefused {
+                refused = true
+            }
+        }
+        throw CopyCheck.FileError(message: refused ? "File Station doesn’t accept the file’s name or path (error 418)."
+                                                   : "File Station can’t find the file.")
+    }
+
+    private struct NameRefused: Error {}
+
+    private func md5IfFound(_ path: String) async throws -> String? {
+        do {
+            let start = try await drive("start", ["file_path": path], api: Self.md5API, version: 2)
+            guard let id = start["taskid"] as? String else { throw DSMError.message("File Station’s answer wasn’t understood.") }
+            do {
+                var wait: UInt64 = 100_000_000, unanswered = 0
+                while true {
+                    try await Task.sleep(nanoseconds: wait)
+                    wait = min(2_000_000_000, wait * 3 / 2)
+                    do {
+                        let r = try await drive("status", ["taskid": id], api: Self.md5API, version: 2)
+                        unanswered = 0
+                        guard (r["finished"] as? NSNumber)?.boolValue == true else { continue }
+                        guard let md5 = r["md5"] as? String, !md5.isEmpty else {
+                            throw CopyCheck.FileError(message: "File Station didn’t return a checksum.")
+                        }
+                        return md5.lowercased()
+                    } catch let error as URLError where error.code != .cancelled && unanswered < 2 {
+                        unanswered += 1          // a large file takes minutes: don't start over right away
+                    }
+                }
+            } catch {
+                if Task.isCancelled {            // no use for it any more: spare the NAS the work
+                    Task { _ = try? await self.drive("stop", ["taskid": id], api: Self.md5API, version: 2) }
+                }
+                throw error
+            }
+        } catch DSMError.api(let name, let method, let code) {
+            switch code {
+            case 106, 107, 119, 150: throw DSMError.api(name: name, method: method, code: code)     // log in again
+            case 102...105: throw DSMError.message("This account isn’t allowed to use File Station.")
+            case 407: throw CopyCheck.FileError(message: "This account isn’t allowed to read the file in File Station.")
+            case 408: return nil
+            case 418: throw NameRefused()
+            default: throw CopyCheck.FileError(message: "File Station reported error \(code).")
+            }
+        }
     }
 
     private func link(from r: [String: Any]) -> DriveLink? {

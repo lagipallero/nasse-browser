@@ -126,7 +126,7 @@ struct BrowserView: View {
                 Button {
                     openWindow(id: "transfers")
                 } label: {
-                    Text("\(transfers.activeSummary) · \(Fmt.speed(transfers.totalSpeed))")
+                    Text("\(transfers.activeSummary) · " + (transfers.onlyVerifying ? "verifying…" : Fmt.speed(transfers.totalSpeed)))
                 }
                 .buttonStyle(.link)
             }

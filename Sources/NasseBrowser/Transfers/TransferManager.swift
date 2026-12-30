@@ -33,6 +33,8 @@ final class Transfer: ObservableObject, Identifiable {
         case running
         /// The connection was lost; resumes automatically when the server is reachable again.
         case waiting
+        /// Copied; the copy is being compared with the original.
+        case verifying
         case completed, cancelled
         case failed(String)
     }
@@ -78,6 +80,40 @@ final class Transfer: ObservableObject, Identifiable {
     fileprivate var completions: [(Bool, String?) -> Void] = []
     private var sample: (time: Date, bytes: Int64)?
 
+    /// What is copied and where to, for comparing the two afterwards. (Nil for moves: then the original is gone.)
+    struct Copies {
+        let original: Place
+        let copy: Place
+        /// Only these files of the folder.
+        var only: Set<String>?
+    }
+    fileprivate var copies: Copies?
+    fileprivate var runStarted = Date()
+    /// When everything was copied (nil: it has to be done, or done again).
+    @Published fileprivate(set) var copied: Date?
+    fileprivate var verifyTask: Task<Void, Never>?
+    /// The completions have run already, before verifying.
+    fileprivate var announced = false
+    /// Folders: comparing which files are there.
+    @Published fileprivate(set) var checkingList = false
+    /// Folders: all files are there, with the right size.
+    @Published fileprivate(set) var isComplete = false
+    /// Symbolic links in an uploaded folder; those are never copied. When a download is merged: those
+    /// that were on this Mac, which it doesn't look behind.
+    @Published fileprivate(set) var skippedLinks = 0
+    /// Already compared, and the same.
+    fileprivate var verified: Set<CopiedFile> = []
+    /// Not the same: only these are copied again.
+    fileprivate var different: [String] = []
+    @Published fileprivate(set) var verifiedFiles = 0
+    @Published fileprivate(set) var filesToVerify = 0
+    @Published fileprivate(set) var verifiedBytes: Int64 = 0
+    @Published fileprivate(set) var bytesToVerify: Int64 = 0
+    /// Compared, and all the same.
+    @Published fileprivate(set) var isVerified = false
+    /// Copied, but why it couldn't be compared.
+    @Published fileprivate(set) var notVerified: String?
+
     @Published fileprivate(set) var status: Status = .running
     @Published fileprivate(set) var bytes: Int64 = 0
     @Published fileprivate(set) var totalBytes: Int64 = 0
@@ -120,7 +156,7 @@ final class Transfer: ObservableObject, Identifiable {
         }
         return "\(verb) “\(name)” → \(destination)"
     }
-    var isActive: Bool { status == .running || status == .waiting }
+    var isActive: Bool { status == .running || status == .waiting || status == .verifying }
 
     var canResume: Bool {
         switch status {
@@ -132,18 +168,58 @@ final class Transfer: ObservableObject, Identifiable {
 
     var isStream: Bool { kind == .stream }
 
+    /// A folder that is copied: afterwards the original is still there to compare with (not so for moves).
+    fileprivate var isFolderCopy: Bool { isFolder && [.upload, .download, .copy].contains(kind) }
+
+    /// Only adds files that aren't there yet ("Merge"). Those that are may differ.
+    var addsOnly: Bool {
+        guard case .job(_, let params) = engine else { return false }
+        return (params["_config"] as? [String: Any])?["IgnoreExisting"] as? Bool == true
+    }
+
+    /// Merging: the files that weren't there before, which are the ones it copies. (Nil: not known yet.)
+    fileprivate var added: Set<String>?
+    @Published fileprivate(set) var lookingForMissing = false
+    /// Merging: files that were there before and aren't the same. They are left alone.
+    @Published fileprivate(set) var existingDiffer: [String] = []
+    /// Changes with every run.
+    fileprivate var runNumber = 0
+    /// Done, but there's something to look at.
+    var needsAttention: Bool { notVerified != nil || !existingDiffer.isEmpty }
+
+    /// What it copies to or from on the server.
+    fileprivate var serverPaths: [String] {
+        switch engine {
+        case .http(let path): return isPreview ? [] : [path]
+        case .stream: return []
+        case .job(_, let params):
+            func path(_ side: String) -> String? {
+                guard let fs = params[side + "Fs"] as? String, fs.hasPrefix(RemotePath.rootFs) else { return nil }
+                let folder = String(fs.dropFirst(RemotePath.rootFs.count))
+                return (params[side + "Remote"] as? String).map { RemotePath.join(folder, $0) } ?? folder
+            }
+            return [kind == .copy ? nil : path("src"), path("dst")].compactMap { $0 }
+        }
+    }
+
     var isHTTP: Bool {
         if case .http = engine { return true }
         return false
     }
 
     var fraction: Double? {
+        if status == .verifying {       // how far a single file is, the server doesn't tell
+            return filesToVerify > 1 && bytesToVerify > 0 ? min(1, Double(verifiedBytes) / Double(bytesToVerify)) : nil
+        }
         guard totalBytes > 0 else { return nil }
         return min(1, Double(bytes) / Double(totalBytes))
     }
 
     fileprivate func prepareRun() {
         status = .running
+        runNumber += 1
+        lookingForMissing = false
+        existingDiffer = []
         jobID = nil
         http = nil
         cancelRequested = false
@@ -156,6 +232,12 @@ final class Transfer: ObservableObject, Identifiable {
         currentFile = nil
         finished = nil
         sample = nil
+        runStarted = Date()
+        copied = nil
+        announced = false
+        isVerified = false
+        isComplete = false
+        notVerified = nil
         if !isHTTP {
             // A re-run rclone job reports only the work that is left.
             bytes = 0
@@ -217,6 +299,8 @@ final class TransferManager: ObservableObject {
     @Published private(set) var totalSpeed: Double = 0
     @Published private(set) var transferringData = false
     @Published private(set) var waitingForConnection = false
+    /// Nothing is moving any more: copies are only being compared.
+    @Published private(set) var onlyVerifying = false
 
     private var pollTask: Task<Void, Never>?
     private var monitorTask: Task<Void, Never>?
@@ -240,10 +324,14 @@ final class TransferManager: ObservableObject {
             }
             if t.http == nil && t.jobID == nil { enterWaiting(t, "Connection lost") }
         }
+        for t in transfers where t.status == .verifying && t.checkingList {
+            t.verifyTask?.cancel()
+            enterWaiting(t, "Connection lost")
+        }
     }
 
     private func enterWaiting(_ t: Transfer, _ message: String) {
-        guard t.isRunning else { return }
+        guard t.isRunning || t.status == .verifying else { return }
         t.status = .waiting
         t.lastError = message
         t.speed = 0
@@ -255,22 +343,29 @@ final class TransferManager: ObservableObject {
 
     // MARK: Starting
 
-    /// Runs an rclone rc method as an async job.
+    /// Runs an rclone rc method as an async job. `copies`: what to compare afterwards.
+    /// `quietly`: doesn't open the Transfers window.
     @discardableResult
     func startJob(kind: Transfer.Kind, name: String, isFolder: Bool, source: String, destination: String,
                   localURL: URL? = nil, method: String, params: [String: Any],
+                  copies: Transfer.Copies? = nil, quietly: Bool = false,
                   onFinish: ((Bool, String?) -> Void)? = nil) -> Transfer {
-        add(Transfer(kind: kind, name: name, isFolder: isFolder, source: source, destination: destination,
-                     localURL: localURL, engine: .job(method: method, params: params)), onFinish: onFinish)
+        let t = Transfer(kind: kind, name: name, isFolder: isFolder, source: source, destination: destination,
+                         localURL: localURL, engine: .job(method: method, params: params))
+        t.copies = copies
+        return add(t, quietly: quietly, onFinish: onFinish)
     }
 
     /// Downloads a single file to exactly `dest`, resumable after interruptions.
     @discardableResult
-    func startFileDownload(remotePath: String, to dest: URL, onFinish: ((Bool, String?) -> Void)? = nil) -> Transfer {
-        add(Transfer(kind: .download, name: RemotePath.name(remotePath), isFolder: false,
-                     source: RemotePath.display(remotePath),
-                     destination: (dest.path as NSString).abbreviatingWithTildeInPath,
-                     localURL: dest, engine: .http(remotePath: remotePath)), onFinish: onFinish)
+    func startFileDownload(remotePath: String, to dest: URL, quietly: Bool = false,
+                           onFinish: ((Bool, String?) -> Void)? = nil) -> Transfer {
+        let t = Transfer(kind: .download, name: RemotePath.name(remotePath), isFolder: false,
+                         source: RemotePath.display(remotePath),
+                         destination: (dest.path as NSString).abbreviatingWithTildeInPath,
+                         localURL: dest, engine: .http(remotePath: remotePath))
+        t.copies = .init(original: .server(remotePath), copy: .mac(dest))
+        return add(t, quietly: quietly, onFinish: onFinish)
     }
 
     /// Downloads a file for a preview. The Transfers window lists it but doesn't open by itself:
@@ -287,11 +382,11 @@ final class TransferManager: ObservableObject {
         cancel(t)
     }
 
-    private func add(_ t: Transfer, onFinish: ((Bool, String?) -> Void)?) -> Transfer {
+    private func add(_ t: Transfer, quietly: Bool = false, onFinish: ((Bool, String?) -> Void)?) -> Transfer {
         if let onFinish { t.completions.append(onFinish) }
         transfers.insert(t, at: 0)
         AppLog.shared.add(.info, .app, "\(t.logDescription): started")
-        if UserDefaults.standard.bool(forKey: PrefKey.autoShowTransfers) && t.kind != .move && !t.isPreview {
+        if UserDefaults.standard.bool(forKey: PrefKey.autoShowTransfers) && t.kind != .move && !t.isPreview && !quietly {
             NotificationCenter.default.post(name: .nasseShowTransfers, object: nil)
         }
         run(t)
@@ -426,6 +521,10 @@ final class TransferManager: ObservableObject {
             Task { try? await openStreams([t], in: app) }      // a failure shows in the list
             return
         }
+        if t.copied != nil {               // only the comparison was interrupted
+            startVerifying(t)
+            return
+        }
         t.prepareRun()
         recomputeTotals()
         switch t.engine {
@@ -435,8 +534,29 @@ final class TransferManager: ObservableObject {
                     handleFailure(t, "Not connected to rclone.")
                     return
                 }
+                let run = t.runNumber
+                if t.addsOnly && t.added == nil {
+                    t.lookingForMissing = true
+                    do {
+                        let missing = try await listDifferences(params, client) {
+                            t.runNumber != run || !t.isRunning || t.cancelRequested || t.restartRequested || t.pausedForConnection
+                        }.missing
+                        guard t.runNumber == run, t.isRunning else { return }
+                        t.added = Set(missing)
+                    } catch {
+                        guard t.runNumber == run, t.isRunning else { return }
+                        if t.restartRequested && !t.cancelRequested { rerun(t) } else { handleFailure(t, error.localizedDescription) }
+                        return
+                    }
+                    t.lookingForMissing = false
+                }
                 var p = params
                 p["_async"] = true
+                if !t.different.isEmpty {
+                    // Damaged copies can have the right size, and then rclone would skip them.
+                    p["_config"] = ["IgnoreTimes": true]
+                    if t.isFolder { p["_filter"] = ["IncludeRule": t.different.map(CopyCheck.filterRule)] }
+                }
                 do {
                     let r = try await client.call(method, p)
                     guard let id = (r["jobid"] as? NSNumber)?.intValue else {
@@ -498,7 +618,7 @@ final class TransferManager: ObservableObject {
             return
         }
         guard let error else {
-            finish(t, .completed)
+            copyFinished(t)
             return
         }
         if t.cancelRequested {
@@ -520,6 +640,10 @@ final class TransferManager: ObservableObject {
 
     func cancel(_ t: Transfer) {
         switch t.status {
+        case .waiting where t.copied != nil, .verifying:
+            t.verifyTask?.cancel()
+            t.notVerified = "stopped"
+            finish(t, .completed)               // the copying itself is done
         case .waiting:
             finish(t, .cancelled)
         case .running where t.isStream:
@@ -567,13 +691,13 @@ final class TransferManager: ObservableObject {
             // If neither has started yet, run() sees restartRequested and stops it as soon as it does.
         case .waiting, .failed, .cancelled:
             rerun(t)
-        case .completed:
+        case .completed, .verifying:
             break
         }
     }
 
     private func rerun(_ t: Transfer) {
-        if t.kind == .move || t.kind == .copy, UserDefaults.standard.bool(forKey: PrefKey.readOnly) {
+        if t.kind == .move || t.kind == .copy, t.copied == nil, UserDefaults.standard.bool(forKey: PrefKey.readOnly) {
             let message = "Read-only mode is on, so this can’t continue. Turn it off in Settings → Browser, then resume."
             if t.isActive { finish(t, .failed(message)) } else { t.status = .failed(message) }
             return
@@ -595,7 +719,7 @@ final class TransferManager: ObservableObject {
     }
 
     func removeCompleted() {
-        transfers.removeAll { $0.status == .completed }
+        transfers.removeAll { $0.status == .completed && !$0.needsAttention }
     }
 
     private func discardPartial(_ t: Transfer) {
@@ -700,7 +824,7 @@ final class TransferManager: ObservableObject {
             let err = (job["error"] as? String) ?? ""
             _ = try? await client.call("core/stats-delete", group, quiet: true)
             if ok {
-                finish(t, .completed)
+                copyFinished(t)
             } else if t.pausedForConnection && !t.cancelRequested {
                 enterWaiting(t, "Connection lost")
             } else if t.restartRequested && !t.cancelRequested {
@@ -715,6 +839,294 @@ final class TransferManager: ObservableObject {
             if (error as? RcError)?.isNotFound == true || t.pollFailures > 20 {
                 handleFailure(t, error.localizedDescription)
             }
+        }
+    }
+
+    // MARK: Comparing copies with the originals
+
+    private func copyFinished(_ t: Transfer) {
+        FolderSizes.shared.touched(t.serverPaths)
+        guard comparesLists(t) || comparesChecksums(t) else {
+            finish(t, .completed)
+            return
+        }
+        t.copied = Date()
+        t.different = []
+        // The files are there: show them in the browser. (Of a folder download, first check that they are.)
+        if t.kind != .download || !comparesLists(t) { announce(t) }
+        startVerifying(t)
+    }
+
+    private func announce(_ t: Transfer) {
+        guard !t.announced else { return }
+        t.announced = true
+        t.completions.forEach { $0(true, nil) }
+    }
+
+    private func comparesLists(_ t: Transfer) -> Bool {
+        t.isFolderCopy && (t.addsOnly || UserDefaults.standard.bool(forKey: PrefKey.verifyFolders))
+    }
+
+    private func comparesChecksums(_ t: Transfer) -> Bool {
+        t.copies != nil && UserDefaults.standard.bool(forKey: PrefKey.verifyTransfers)
+    }
+
+    private func startVerifying(_ t: Transfer) {
+        t.cancelRequested = false
+        t.restartRequested = false
+        t.pausedForConnection = false
+        t.lastError = nil
+        t.finished = nil
+        t.speed = 0
+        t.eta = nil
+        t.currentFile = nil
+        t.verifiedFiles = 0
+        t.filesToVerify = 0
+        t.verifiedBytes = 0
+        t.bytesToVerify = 0
+        t.checkingList = comparesLists(t)
+        t.status = .verifying
+        recomputeTotals()
+        AppLog.shared.add(.info, .app, "\(t.logDescription): copied, verifying…")
+        t.verifyTask = Task { await verify(t) }
+    }
+
+    private func verify(_ t: Transfer) async {
+        if t.checkingList {
+            let result = await compareLists(t)
+            guard !Task.isCancelled, t.status == .verifying else { return }     // stopped meanwhile
+            t.checkingList = false
+            switch result {
+            case .complete:
+                t.isComplete = true
+            case .missing(let names):
+                t.copied = nil
+                // (Merging again would leave incomplete ones as they are.)
+                if t.addsOnly { t.different = names }
+                for name in names.prefix(20) {
+                    AppLog.shared.add(.warning, .app, "“\(name)” in “\(t.name)” is missing or incomplete in the copy")
+                }
+                // (Not copied again automatically: someone may have deleted or moved them just now.)
+                finish(t, .failed(names.count == 1 ? "“\(names[0])” is missing or incomplete in the copy. Resume copies it again."
+                    : "\(names.count) files are missing or incomplete in the copy, e.g. “\(names[0])”. Resume copies them again."))
+                return
+            case .gone:
+                t.notVerified = "The copy isn’t there any more. It was moved, renamed or deleted."
+                finish(t, .completed)
+                return
+            case .offline:
+                enterWaiting(t, "Connection lost")
+                return
+            case .unknown(let reason):
+                t.notVerified = "The list of files couldn’t be compared: \(reason)"
+                finish(t, .completed)
+                return
+            }
+        }
+        guard comparesChecksums(t), let copies = t.copies else {
+            finish(t, .completed)
+            return
+        }
+        announce(t)
+        let all: [CopiedFile]
+        do {
+            all = try await copiedFiles(t, copies)
+        } catch {
+            let reachable = await serverReachable()
+            guard !Task.isCancelled, t.status == .verifying else { return }
+            if reachable {
+                t.notVerified = "The files couldn’t be listed: \(error.localizedDescription)"
+                finish(t, .completed)
+            } else {
+                enterWaiting(t, "Connection lost")
+            }
+            return
+        }
+        guard !Task.isCancelled, t.status == .verifying else { return }
+        let otherSize = Set(t.existingDiffer)
+        let left = all.filter { !t.verified.contains($0) && !otherSize.contains($0.name) }
+        t.filesToVerify = all.count
+        t.verifiedFiles = all.count - left.count
+        t.bytesToVerify = all.reduce(0) { $0 + $1.size }
+        t.verifiedBytes = t.bytesToVerify - left.reduce(0) { $0 + $1.size }
+
+        var different: [String] = [], edited = 0
+        var unknown: [(name: String, reason: String)] = []
+        var unavailable: String?, offline = false
+        let since = t.runStarted
+        await withTaskGroup(of: (CopiedFile, CopyCheck.Result).self) { group in
+            var next = left.makeIterator()
+            func add() {
+                guard !Task.isCancelled, unavailable == nil, !offline, let f = next.next() else { return }
+                group.addTask { (f, await self.check(f, started: since)) }
+            }
+            for _ in 0..<3 { add() }
+            for await (f, result) in group {
+                guard !Task.isCancelled else { break }
+                switch result {
+                case .same: t.verified.insert(f)
+                case .different where t.addsOnly && t.added?.contains(f.name) != true:
+                    t.existingDiffer.append(f.name)
+                case .different(let wasEdited):
+                    different.append(f.name)
+                    if wasEdited { edited += 1 }
+                    AppLog.shared.add(.error, .app, "The copy “\(f.copy.display)” isn’t the same as the original"
+                        + (wasEdited ? ", which was changed after the upload began" : ": the MD5 checksums differ"))
+                case .unknown(let reason):
+                    unknown.append((f.name, reason))
+                    AppLog.shared.add(.warning, .app, "“\(f.copy.display)” couldn’t be verified: \(reason)")
+                case .unavailable(let reason): if unavailable == nil { unavailable = reason; group.cancelAll() }
+                case .offline: offline = true
+                case .stopped: break
+                }
+                t.verifiedFiles += 1
+                t.verifiedBytes += f.size
+                t.currentFile = f.name
+                add()
+            }
+        }
+        guard !Task.isCancelled, t.status == .verifying else { return }     // stopped meanwhile
+        if offline {
+            enterWaiting(t, "Connection lost")
+        } else if let first = different.first {
+            t.different = different
+            t.copied = nil
+            let verb = switch t.kind { case .upload: "uploads"; case .download: "downloads"; default: "copies" }
+            let place = if case .mac = copies.copy { "on this Mac" } else { "on the server" }
+            let again = "Resume \(verb) \(different.count == 1 ? "it" : "them") again."
+            let what = !t.isFolder ? "The copy \(place) isn’t the same as the original"
+                : different.count == 1 ? "The copy of “\(first)” \(place) isn’t the same as the original"
+                : "\(different.count) of \(all.count) copies \(place) aren’t the same as the originals"
+            let why = edited == 0 ? "" : edited == different.count
+                ? " (changed on this Mac after the upload began)" : " (\(edited) changed on this Mac after the upload began)"
+            finish(t, .failed("\(what)\(why). \(again)"))
+        } else {
+            if let unavailable {
+                t.notVerified = unavailable
+            } else if let first = unknown.first {
+                t.notVerified = t.isFolder ? "\(unknown.count) of \(all.count) files, e.g. “\(first.name)”: \(first.reason)" : first.reason
+            } else {
+                t.isVerified = !all.isEmpty && t.existingDiffer.isEmpty
+            }
+            finish(t, .completed)
+        }
+    }
+
+    private enum ListResult {
+        case complete, missing([String]), offline, unknown(String)
+        /// The whole copy is.
+        case gone
+    }
+
+    /// Whether every file of a folder is in the copy, with the same size. (Other files in the copy don't matter.)
+    private func compareLists(_ t: Transfer) async -> ListResult {
+        guard case .job(_, let params) = t.engine else { return .complete }
+        if case .mac(let folder) = t.copies?.original {
+            t.skippedLinks = await Task.detached { CopyCheck.symbolicLinks(in: folder) }.value
+        } else if t.addsOnly, t.kind == .download, let filter = params["_filter"] as? [String: [String]] {
+            t.skippedLinks = (filter["ExcludeRule"]?.count ?? 0) / 2          // see startDownload()
+        }
+        var tries = 0
+        while true {
+            do {
+                guard let client = AppModel.shared.client else { throw RcError(message: "Not connected to rclone.") }
+                var (missing, differ) = try await listDifferences(params, client) { Task.isCancelled }
+                if t.addsOnly {
+                    // What was there before the merge may differ, but what it copied may not.
+                    let added = t.added ?? []
+                    t.existingDiffer = differ.filter { !added.contains($0) }.sorted()
+                    differ = differ.filter(added.contains)
+                }
+                missing += differ
+                if missing.isEmpty { return .complete }
+                guard await serverReachable() else { return .offline }
+                if let there = try? await copyExists(params, client), !there { return .gone }
+                return .missing(missing.sorted())
+            } catch {
+                if Task.isCancelled { return .offline }                 // not used
+                guard await serverReachable() else { return .offline }
+                tries += 1
+                if tries > 2 { return .unknown(error.localizedDescription) }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    /// The files of a folder that aren't in the copy, or have another size there. rclone lists both
+    /// sides itself, so names and filters work the same way as when it copies them.
+    private func listDifferences(_ params: [String: Any], _ client: RcClient,
+                                 isStopped: () -> Bool) async throws -> (missing: [String], differ: [String]) {
+        var p = params.filter { ["srcFs", "dstFs", "_filter"].contains($0.key) }
+        for key in ["_async", "oneWay", "missingOnDst", "differ", "error"] { p[key] = true }
+        p["_config"] = ["SizeOnly": true]
+        let start = try await client.call("operations/check", p)
+        guard let id = (start["jobid"] as? NSNumber)?.intValue else { throw RcError(message: "rclone did not return a job id.") }
+        var wait: UInt64 = 100_000_000
+        var status: [String: Any]
+        repeat {
+            try? await Task.sleep(nanoseconds: wait)
+            if isStopped() {
+                Task { _ = try? await client.call("job/stop", ["jobid": id], quiet: true) }
+                throw CancellationError()
+            }
+            wait = min(1_000_000_000, wait * 3 / 2)
+            status = try await client.call("job/status", ["jobid": id])
+        } while (status["finished"] as? Bool) != true
+        _ = try? await client.call("core/stats-delete", ["group": "job/\(id)"], quiet: true)
+
+        let out = status["output"] as? [String: Any] ?? [:]
+        if (status["success"] as? Bool) == true, (out["success"] as? Bool) == true { return ([], []) }
+        func names(_ key: String) -> [String] { out[key] as? [String] ?? [] }
+        let result = out["status"] as? String ?? status["error"] as? String ?? ""
+        // If a folder couldn't be listed, its files count as missing too. Then the result
+        // tells the error instead of the number of differences.
+        guard names("error").isEmpty, result.hasSuffix("differences found") else { throw RcError(message: RcClient.tidy(result)) }
+        return (names("missingOnDst"), names("differ"))
+    }
+
+    private func copyExists(_ params: [String: Any], _ client: RcClient) async throws -> Bool {
+        guard let copy = params["dstFs"] as? String else { return true }
+        guard copy.hasPrefix(RemotePath.rootFs) else { return FileManager.default.fileExists(atPath: copy) }
+        let path = String(copy.dropFirst(RemotePath.rootFs.count))
+        return try await client.call("operations/stat", ["fs": RemotePath.rootFs, "remote": path], quiet: true)["item"] is [String: Any]
+    }
+
+    private func copiedFiles(_ t: Transfer, _ c: Transfer.Copies) async throws -> [CopiedFile] {
+        guard t.isFolder else {
+            // (If the file is gone, reading it fails later with a clear message.)
+            var date = Date.distantPast
+            if case .mac(let url) = c.original { date = CopyCheck.modified(url) ?? date }
+            let size = [c.original, c.copy].compactMap { if case .mac(let url) = $0 { CopyCheck.size(url) } else { nil } }.first
+            return [CopiedFile(name: t.name, original: c.original, copy: c.copy, size: size ?? t.totalBytes, modified: date)]
+        }
+        let all: [CopiedFile]
+        switch c.original {
+        case .mac(let folder): all = await Task.detached { CopyCheck.files(in: folder, copiedTo: c.copy) }.value
+        case .server(let path):
+            guard let client = AppModel.shared.client else { throw RcError(message: "Not connected to rclone.") }
+            all = try await CopyCheck.files(on: client, in: path, copiedTo: c.copy)
+        }
+        // (Swift takes both ways of writing "ä" for the same.)
+        return c.only.map { only in all.filter { only.contains($0.name) } } ?? all
+    }
+
+    private func check(_ f: CopiedFile, started: Date) async -> CopyCheck.Result {
+        let copyDate: Date? = if case .mac(let url) = f.copy { CopyCheck.modified(url) } else { nil }
+        switch await CopyCheck.checksums(f.original, f.copy, size: f.size) {
+        case .both(let original, let copy):
+            if original == copy { return .same }
+            if case .mac(let url) = f.original {
+                return .different(edited: f.modified > started || CopyCheck.modified(url) != f.modified)
+            }
+            // A download may be open in an app already: copying it again would lose what was changed.
+            if case .mac(let url) = f.copy, CopyCheck.modified(url) != copyDate || copyDate.map({ $0 > started }) == true {
+                return .unknown("It was changed on this Mac after the download.")
+            }
+            return .different(edited: false)
+        case .unknown(let reason): return .unknown(reason)
+        case .unavailable(let reason): return .unavailable(reason)
+        case .offline: return .offline
+        case .stopped: return .stopped
         }
     }
 
@@ -751,7 +1163,7 @@ final class TransferManager: ObservableObject {
                 DistributedNotificationCenter.default().post(
                     name: Notification.Name("com.apple.DownloadFileFinished"), object: url.path)
             }
-            if UserDefaults.standard.bool(forKey: PrefKey.autoRemoveCompleted) {
+            if UserDefaults.standard.bool(forKey: PrefKey.autoRemoveCompleted), !t.needsAttention {
                 Task {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     if t.status == .completed { transfers.removeAll { $0.id == t.id } }
@@ -759,9 +1171,15 @@ final class TransferManager: ObservableObject {
             }
         }
         let message: String? = if case .failed(let m) = status { m } else { nil }
+        if t.copied == nil { FolderSizes.shared.touched(t.serverPaths) }       // some of it may have been copied
         switch status {
         case .completed:
-            AppLog.shared.add(.info, .app, "\(t.logDescription): done" + (t.totalBytes > 0 ? " (\(Fmt.bytes(t.totalBytes)))" : ""))
+            AppLog.shared.add(.info, .app, "\(t.logDescription): done" + (t.totalBytes > 0 ? " (\(Fmt.bytes(t.totalBytes)))" : "")
+                + (t.isComplete ? ", all files copied" : "") + (t.isVerified ? ", verified" : ""))
+            for name in t.existingDiffer.prefix(20) {
+                AppLog.shared.add(.warning, .app, "“\(name)” in “\(t.name)” was there before the merge and is different. It was left alone.")
+            }
+            if let why = t.notVerified { AppLog.shared.add(.warning, .app, "\(t.logDescription): not verified: \(why)") }
         case .cancelled:
             AppLog.shared.add(.info, .app, "\(t.logDescription): stopped")
         case .failed(let m):
@@ -770,7 +1188,7 @@ final class TransferManager: ObservableObject {
             break
         }
         // Callbacks (e.g. refreshing the browser) run after every outcome; a resumed transfer runs them again.
-        t.completions.forEach { $0(status == .completed, message) }
+        if !t.announced { t.completions.forEach { $0(status == .completed, message) } }
         if t.removeWhenStopped && status != .completed { remove(t) }
         recomputeTotals()
         waitingForConnection = transfers.contains { $0.status == .waiting }
@@ -788,6 +1206,7 @@ final class TransferManager: ObservableObject {
         let running = transfers.filter(\.isRunning)
         totalSpeed = running.reduce(0) { $0 + $1.speed }
         transferringData = running.contains { $0.kind == .download || $0.kind == .upload }
+        onlyVerifying = running.isEmpty && transfers.contains { $0.status == .verifying }
     }
 
     /// "2 transfers, 1 stream" for the status bar.

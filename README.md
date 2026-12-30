@@ -12,6 +12,16 @@ Built on [rclone](https://rclone.org).
 - **Preview** files with the space bar, as in Finder (macOS only).
 - **Search** the opened folders as you type, or the whole server with Deep Search.
 - **Resume transfers** automatically when a lost connection comes back.
+- **Check copied folders:** after copying a folder, the app makes sure that every file is there with the right size
+  (macOS only). You can turn this off in **Settings → Compare & Verify**.
+- **Verify transfers:** compare each copied file's MD5 checksum with the original (macOS only, needs a Synology NAS).
+  Turn it on in **Settings → Compare & Verify**.
+- **Compare & verify** a file or folder on the server with one on your Mac: names, sizes, dates and contents (macOS only). Comparing
+  contents needs a Synology NAS. You can then copy single files either way, update a whole side, or sync both.
+- **Merge folders:** when you copy a folder to a place that already has it, on the server or on your Mac, you can add only
+  the missing files. The app then checks that every file is there (macOS only).
+- **Folder sizes:** right-click a folder to see its total size. The app keeps it on your Mac and updates it after your
+  transfers (macOS only).
 - **Read-only mode** protects the files on the server: you can only add new ones, after confirming.
 - **Share public links** to files and folders with Synology Drive (macOS only, needs a Synology NAS).
 - **OpenVPN:** connect a VPN automatically before the server, if you need one.

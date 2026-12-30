@@ -61,6 +61,8 @@ final class SynologySharing: ObservableObject {
     /// DSM refused the login: not tried again in the background, as DSM blocks computers after
     /// too many failed logins.
     private var loginRefused = false
+    /// Why this session can't calculate checksums.
+    private var md5Problem: String?
     private var sharedTask: Task<Void, Never>?
     private var sharedAgain = false
     private var lastSharedCheck = Date.distantPast
@@ -194,6 +196,7 @@ final class SynologySharing: ObservableObject {
         lastSharedCheck = .distantPast
         loginTask = nil
         loginRefused = false
+        md5Problem = nil
         sharedItems = [:]
         sharedItemsProblem = nil
         isLoggedIn = false
@@ -217,13 +220,22 @@ final class SynologySharing: ObservableObject {
 
     /// The DSM session, logged in if it wasn't yet. `background`: nobody asked for it just now, so
     /// it never asks for a 2-factor code.
-    private func loggedInClient(background: Bool = false) async throws -> DSMClient {
+    /// `needsDrive`: Synology Drive has to be there.
+    private func loggedInClient(background: Bool = false, needsDrive: Bool = true) async throws -> DSMClient {
         // One login at a time. If the one going on fails, the user's own request still tries itself.
         if let running = loginTask {
-            if let c = try? await running.value, c === client { return c }
-            if background { throw CancellationError() }
+            do {
+                let c = try await running.value
+                if c === client { return c }
+                if background { throw CancellationError() }
+            } catch DSMError.driveMissing where !needsDrive {
+                // It only failed because it was for Synology Drive. The first one here tries itself.
+                if let again = loginTask, again != running { return try await again.value }
+            } catch where background {
+                throw needsDrive ? CancellationError() : error
+            } catch {}
         }
-        let task = Task { try await logIn(background: background) }
+        let task = Task { try await logIn(background: background, needsDrive: needsDrive) }
         loginTask = task
         defer { if loginTask == task { loginTask = nil } }
         let c = try await task.value
@@ -240,7 +252,7 @@ final class SynologySharing: ObservableObject {
         return c
     }
 
-    private func logIn(background: Bool) async throws -> DSMClient {
+    private func logIn(background: Bool, needsDrive: Bool) async throws -> DSMClient {
         guard isEnabled else { throw DSMError.message("Synology Drive is turned off in Settings → Sharing.") }
         guard let config, let c = currentClient() else {
             throw DSMError.message("The LAN address isn’t valid. Check it in Settings → Sharing.")
@@ -254,7 +266,7 @@ final class SynologySharing: ObservableObject {
         let hasDrive = try await c.discover()
         guard c === client else { throw CancellationError() }      // settings changed or disconnected meanwhile
         status = .synology(drive: hasDrive)
-        guard hasDrive else { throw DSMError.driveMissing }
+        guard hasDrive || !needsDrive else { throw DSMError.driveMissing }
 
         let account = "\(config.user)@\(config.url.host ?? "")"
         let own = config.usesServerLogin
@@ -304,8 +316,8 @@ final class SynologySharing: ObservableObject {
     }
 
     /// Runs `work` logged in, logging in again if the session ended in the meantime.
-    private func perform<T: Sendable>(background: Bool = false, _ work: (DSMClient) async throws -> T) async throws -> T {
-        let c = try await loggedInClient(background: background)
+    private func perform<T: Sendable>(background: Bool = false, needsDrive: Bool = true, _ work: (DSMClient) async throws -> T) async throws -> T {
+        let c = try await loggedInClient(background: background, needsDrive: needsDrive)
         do {
             return try await work(c)
         } catch let error as DSMError where error.sessionEnded {
@@ -313,7 +325,7 @@ final class SynologySharing: ObservableObject {
                 client = nil
                 isLoggedIn = false
             }
-            return try await work(try await loggedInClient(background: background))
+            return try await work(try await loggedInClient(background: background, needsDrive: needsDrive))
         }
     }
 
@@ -335,6 +347,31 @@ final class SynologySharing: ObservableObject {
         } catch {
             AppLog.shared.add(.info, .app, "DSM doesn’t tell how much space is used: \(error.localizedDescription)")
             return nil
+        }
+    }
+
+    /// The MD5 checksum of a file on the server. An `CopyCheck.FileError` applies to this file
+    /// only, a `URLError` means no answer, and other errors that no file can be checked.
+    func md5(of path: String) async throws -> String {
+        guard app.isConnected else { throw URLError(.notConnectedToInternet) }
+        if status == .notSynology { throw DSMError.message("This needs a Synology NAS.") }
+        if let md5Problem { throw DSMError.message(md5Problem) }
+        if loginRefused { throw DSMError.message(sharedItemsProblem ?? "DSM refused the login.") }
+        let full = "/" + fullPath(path)
+        do {
+            return try await perform(background: true, needsDrive: false) { try await $0.md5(of: full) }
+        } catch let error as DSMError {
+            switch error {
+            case .login, .codeNeeded:
+                loginRefused = true
+                if case .codeNeeded = error { twoFactor = .codeNeeded }
+                sharedItemsProblem = error.localizedDescription
+            case _ where error.sessionEnded:     // also right after logging in: File Station isn't allowed
+                md5Problem = "This account isn’t allowed to use File Station."
+                throw DSMError.message(md5Problem!)
+            default: break
+            }
+            throw error
         }
     }
 
@@ -435,9 +472,13 @@ final class SynologySharing: ObservableObject {
     }
 
     private func drivePathIfAny(for path: String) -> String? {
+        SynologyAddress.drivePath(fullPath(path), user: app.settings.username)
+    }
+
+    /// From the server's root, also if the browser starts in a folder.
+    private func fullPath(_ path: String) -> String {
         let base = app.settings.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let full = [base, path].filter { !$0.isEmpty }.joined(separator: "/")
-        return SynologyAddress.drivePath(full, user: app.settings.username)
+        return [base, path].filter { !$0.isEmpty }.joined(separator: "/")
     }
 
     func existingLink(_ drivePath: String) async throws -> DriveLink? {

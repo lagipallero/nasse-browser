@@ -93,6 +93,15 @@ enum PrefKey {
     static let hiddenFolders = "hiddenFolders"      // paths of folders hidden with the context menu
     static let showHidden = "showHiddenItems"      // View menu: show everything that is hidden
     static let hideMoves = "hideMoveOperations"
+    static let verifyFolders = "verifyFolders"     // after copying a folder, check that every file is there
+    static let checksumSpeed = "checksumSpeed"     // measured: bytes per second the server reads for MD5
+    static let verifyTransfers = "verifyUploads"   // compare MD5 checksums after copying (Synology only); once only uploads
+    // Compare & Verify: what counts, or is shown.
+    static let compareNames = "compareNames"             // of a compared file
+    static let compareFolderNames = "compareFolderNames" // of a compared folder
+    static let compareSizes = "compareSizes"
+    static let compareContents = "compareContents"
+    static let compareDates = "compareDates"
     static let searchEnabled = "searchEnabled"
     static let readOnly = "readOnlyMode"
     static let openWith = "openWithApp"            // "" = VLC, "default" = system default app, else an app path
@@ -125,6 +134,13 @@ enum PrefKey {
             hidePatterns: NameFilter.defaultPatterns,
             showHidden: false,
             hideMoves: false,
+            verifyFolders: true,
+            verifyTransfers: false,
+            compareNames: true,
+            compareFolderNames: true,
+            compareSizes: true,
+            compareContents: true,
+            compareDates: true,
             searchEnabled: true,
             readOnly: false,
             openWith: "",
@@ -402,6 +418,7 @@ final class AppModel: ObservableObject {
             lastHealthCheck = Date()
             connection = .connected
             connectionID += 1
+            FolderSizes.shared.update()        // those that were still to be done
             AppLog.shared.add(.info, .app, (background ? "Server is back: connected to " : "Connected to ")
                               + "\(settings.url) in \(Int(Date().timeIntervalSince(connectStart) * 1000)) ms (rclone \(rcloneVersion), server answered in \(latencyMs ?? 0) ms)")
             refusedAttempts = 0

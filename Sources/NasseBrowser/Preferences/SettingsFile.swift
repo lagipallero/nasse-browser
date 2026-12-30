@@ -61,6 +61,8 @@ struct SettingsFile {
             PrefKey.downloadFolder: text, PrefKey.openWith: text,
             PrefKey.transfers: number(1...16), PrefKey.previewLimitMB: number(1...1_000_000),
             PrefKey.autoShowTransfers: bool, PrefKey.autoRemoveCompleted: bool, PrefKey.hideMoves: bool,
+            PrefKey.verifyFolders: bool, PrefKey.verifyTransfers: bool,
+            PrefKey.compareNames: bool, PrefKey.compareFolderNames: bool, PrefKey.compareSizes: bool, PrefKey.compareContents: bool, PrefKey.compareDates: bool,
             PrefKey.hideEnabled: bool, PrefKey.hidePatterns: text, PrefKey.showHidden: bool,
             PrefKey.hiddenFolders: { $0 as? [String] },
             PrefKey.searchEnabled: bool, PrefKey.deepSearchFolders: bool, PrefKey.deepSearchFiles: bool,

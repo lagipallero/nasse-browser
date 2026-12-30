@@ -61,7 +61,7 @@ struct TransfersView: View {
     private var summary: String {
         if manager.waitingForConnection { return "Waiting for connection…" }
         if active > 0 {
-            return "\(active) active · \(Fmt.speedFixed(manager.totalSpeed))"
+            return "\(active) active · " + (manager.onlyVerifying ? "Verifying…" : Fmt.speedFixed(manager.totalSpeed))
         }
         return ""
     }
@@ -105,7 +105,8 @@ struct TransferRow: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(detailColor)
-                    .lineLimit(2)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             Spacer(minLength: 4)
@@ -138,13 +139,15 @@ struct TransferRow: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-                .help(transfer.isStream ? "End the stream" : "Stop")
-                Button { TransferManager.shared.restart(transfer) } label: {
-                    Image(systemName: "arrow.clockwise.circle.fill").font(.title3)
+                .help(transfer.isStream ? "End the stream" : transfer.status == .verifying ? "Stop verifying (everything is copied)" : "Stop")
+                if transfer.status != .verifying {
+                    Button { TransferManager.shared.restart(transfer) } label: {
+                        Image(systemName: "arrow.clockwise.circle.fill").font(.title3)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(Color.accentColor)
+                    .help(restartHelp)
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Color.accentColor)
-                .help(restartHelp)
             }
         } else if transfer.status == .completed, transfer.kind == .download, !transfer.isPreview, let url = transfer.localURL {
             Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: {
@@ -178,6 +181,7 @@ struct TransferRow: View {
         case .failed: .red
         case .cancelled: .gray
         case .waiting: .orange
+        case .completed where transfer.needsAttention: .orange
         case .running where transfer.isStream: StreamBar.color
         default: .accentColor
         }
@@ -185,7 +189,7 @@ struct TransferRow: View {
 
     private var detailColor: Color {
         if case .failed = transfer.status { return .red }
-        if transfer.status == .waiting || (transfer.isRunning && transfer.interrupted) { return .orange }
+        if transfer.status == .waiting || (transfer.status == .completed && transfer.needsAttention) || (transfer.isRunning && transfer.interrupted) { return .orange }
         return .secondary
     }
 
@@ -197,7 +201,7 @@ struct TransferRow: View {
             return "Connection to the server lost" + amount
         case .running where transfer.connections == 0:
             return "Waiting for \(transfer.destination)…" + amount
-        case .running, .waiting:
+        case .running, .waiting, .verifying:
             return "Streaming" + amount + " · \(Fmt.speedFixed(transfer.speed))"
         case .completed:
             return "Finished" + amount + " · continues if \(transfer.destination) plays it again"
@@ -235,7 +239,7 @@ struct TransferRow: View {
             if transfer.totalBytes > 0 {
                 parts.append("\(Fmt.bytesFixed(transfer.bytes)) of \(Fmt.bytesFixed(transfer.totalBytes))")
             } else {
-                parts.append(transfer.kind == .move ? "Moving…" : "Preparing…")
+                parts.append(transfer.kind == .move ? "Moving…" : transfer.lookingForMissing ? "Looking for missing files…" : "Preparing…")
             }
             if transfer.speed > 0 { parts.append(Fmt.speedFixed(transfer.speed)) }
             if let eta = transfer.eta, eta > 0 { parts.append("\(Fmt.durationFixed(Double(eta))) left") }
@@ -251,15 +255,37 @@ struct TransferRow: View {
         case .waiting:
             return "Connection lost. Resumes automatically when the server is reachable."
                 + (transfer.bytes > 0 ? " (\(Fmt.bytesFixed(transfer.bytes)) done)" : "")
+        case .verifying:
+            if transfer.checkingList { return "Verifying… · Checking that all files " + (transfer.addsOnly ? "are there" : "were copied") }
+            var s = "Verifying…"
+            if transfer.isFolder, transfer.filesToVerify > 0 {
+                s += " · \(transfer.verifiedFiles) of \(transfer.filesToVerify) files"
+                if let cur = transfer.currentFile { s += "\n" + cur }
+            } else if transfer.totalBytes > 0 {
+                s += " · \(Fmt.bytesFixed(transfer.totalBytes)) copied"
+            }
+            return s
         case .completed:
-            let elapsed = (transfer.finished ?? Date()).timeIntervalSince(transfer.started)
+            let elapsed = (transfer.copied ?? transfer.finished ?? Date()).timeIntervalSince(transfer.started)
             var s = transfer.kind == .move ? "Moved" : "Done"
             if transfer.totalBytes > 0 { s += " · \(Fmt.bytesFixed(transfer.totalBytes))" }
-            if transfer.isFolder, transfer.filesTotal > 0 { s += " · \(transfer.filesTotal) files" }
+            if transfer.isFolder, transfer.filesTotal > 0 { s += " · \(transfer.filesTotal) file\(transfer.filesTotal == 1 ? "" : "s")" }
             s += " in \(Fmt.durationFixed(elapsed))"
             if transfer.totalBytes > 0, elapsed > 0 {
                 s += " · \(Fmt.speedFixed(Double(transfer.totalBytes) / elapsed)) average"
             }
+            if transfer.isComplete { s += transfer.addsOnly ? " · all files are there" : " · all files copied" }
+            if transfer.isVerified { s += transfer.isComplete ? " and verified" : " · verified" }
+            if transfer.skippedLinks > 0 {
+                s += "\n\(transfer.skippedLinks) symbolic link\(transfer.skippedLinks == 1 ? "" : "s") "
+                    + (transfer.kind == .download ? "in the folder on this Mac skipped" : transfer.skippedLinks == 1 ? "wasn’t copied" : "weren’t copied")
+            }
+            if let first = transfer.existingDiffer.first {
+                let n = transfer.existingDiffer.count
+                s += n == 1 ? "\n“\(first)” was there already and is different. It was left alone."
+                    : "\n\(n.formatted()) files were there already and are different, e.g. “\(first)”. They were left alone."
+            }
+            if let why = transfer.notVerified { s += "\nNot verified: \(why)" }
             return s
         case .cancelled:
             return "Stopped" + (transfer.bytes > 0 ? " after \(Fmt.bytesFixed(transfer.bytes))" : "") + " · can be resumed"
