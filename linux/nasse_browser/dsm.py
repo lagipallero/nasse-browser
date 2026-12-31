@@ -400,7 +400,7 @@ def _int(v, default: int) -> int:
 # ---------------------------------------------------------------- addresses and paths
 
 def address_url(text: str, scheme: str = "https", dsm_ports: bool = False) -> str | None:
-    """"nas.example.com", "https://10.8.0.1:5001/"… as a URL. Without a scheme: `scheme`; without a port:
+    """"nas.example.com", "https://192.168.1.10:5001/"… as a URL. Without a scheme: `scheme`; without a port:
     DSM's own port, if `dsm_ports`."""
     s = (text or "").strip()
     if not s:

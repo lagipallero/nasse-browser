@@ -381,7 +381,7 @@ private final class DSMTransport: NSObject, URLSessionTaskDelegate, @unchecked S
 // MARK: - Addresses and paths
 
 enum SynologyAddress {
-    /// "nas.example.com", "https://10.8.0.1:5001/"… as a URL. Without a scheme: `scheme`; without a
+    /// "nas.example.com", "https://192.168.1.10:5001/"… as a URL. Without a scheme: `scheme`; without a
     /// port: DSM's own port, if `dsmPorts`.
     static func url(from text: String, scheme: String = "https", dsmPorts: Bool) -> URL? {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
