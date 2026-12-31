@@ -173,14 +173,18 @@ def finished_runs(client: RcClient, method: str, runs: list[tuple], stopped) -> 
     return [first] + [output(wait_for_job(client, client.call(*r).get("jobid"), stopped)) for r in rest]
 
 
-def list_differences(plan, params: dict, client: RcClient, stopped) -> tuple[list[str], list[str]]:
-    """The files of a folder that aren't in the copy, and those that have another size there. rclone lists
-    both sides itself, so names and filters work the same way as when it copies them."""
+def list_differences(plan, params: dict, client: RcClient, stopped,
+                     matching: bool = False) -> tuple[list[str], list[str], list[str]]:
+    """The files of a folder that aren't in the copy, those that have another size there, and (`matching`) those that
+    have the same one. rclone lists both sides itself, so names and filters work the same way as when it copies them."""
     p = {k: v for k, v in params.items() if k in ("srcFs", "dstFs", "_filter")}
     p.update(dict.fromkeys(("oneWay", "missingOnDst", "differ", "error"), True), _config={"SizeOnly": True})
+    if matching:
+        p["match"] = True
     runs = plan.runs(p)
-    missing, differ = [], []
+    missing, differ, same = [], [], []
     for (part, _), out in zip(runs, finished_runs(client, "operations/check", runs, stopped)):
+        same += [rjoin(part.source, n) for n in out.get("match") or []]
         if out.get("success"):
             continue
         # ("error" is a list of files, unless the whole run failed.)
@@ -192,7 +196,28 @@ def list_differences(plan, params: dict, client: RcClient, stopped) -> tuple[lis
             raise RcError(tidy(result) or "The folders couldn’t be compared.")
         missing += [rjoin(part.source, n) for n in out.get("missingOnDst") or []]
         differ += [rjoin(part.source, n) for n in out.get("differ") or []]
-    return missing, differ
+    return missing, differ, same
+
+
+def modification_dates(params: dict, client: RcClient, stopped) -> dict[str, str]:
+    """When the files in the copy of a folder were modified, by their names in the standard way."""
+    out = finished_runs(client, "operations/list", [(None, {
+        "fs": params["dstFs"], "remote": "", "_config": {"Checkers": 16},
+        "opt": {"recurse": True, "filesOnly": True, "noMimeType": True}})], stopped)[0]
+    if out.get("error"):
+        if "directory not found" in out["error"]:
+            return {}
+        raise RcError(tidy(out["error"]))
+    dates: dict[str, str] = {}
+    for e in out.get("list") or []:
+        name = nfc(e.get("Path") or "")
+        dates[name] = "" if name in dates else e.get("ModTime") or ""       # "": can't tell
+    return dates
+
+
+def is_replaced(file: str, before: dict[str, str], now: dict[str, str]) -> bool:
+    name = nfc(file)
+    return bool(now.get(name)) and before.get(name) != "" and now[name] != before.get(name)
 
 
 def wait_for_job(client: RcClient, job, stopped) -> dict:

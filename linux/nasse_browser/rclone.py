@@ -91,6 +91,7 @@ def _describe(params: dict | None) -> str:
 _PID_FILE = STATE_DIR / "rclone.pid"
 _TIME_RE = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) ")
 _RC_ERR_RE = re.compile(r'^rc: "[^"]+": error: ')
+_COMPARED_RE = re.compile(r": (file not in .+|sizes differ)$")
 
 
 class RcloneDaemon:
@@ -244,7 +245,11 @@ class RcloneDaemon:
                     pass
                 line = line[m.end():]
             # rclone's NOTICE means "normal but notable" (e.g. "Serving remote control on …").
-            if line.startswith(("ERROR", "CRITICAL")):
+            # Also not an error: a file that isn't in the copy, before merging. (What's missing after copying, the app
+            # logs itself.)
+            if _COMPARED_RE.search(line):
+                level = INFO
+            elif line.startswith(("ERROR", "CRITICAL")):
                 level = ERROR
             elif line.startswith("WARNING"):
                 level = WARNING

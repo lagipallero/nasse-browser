@@ -212,8 +212,11 @@ final class RcloneDaemon {
             }
             // rclone's levels: ERROR/CRITICAL are errors, WARNING a warning. NOTICE means
             // "normal but notable" (e.g. "Serving remote control on …"), so it's info here.
+            // Also not an error: a file that isn't in the copy, before merging. (What's missing after
+            // copying, the app logs itself.)
             let level: AppLog.Level
-            if line.hasPrefix("ERROR") || line.hasPrefix("CRITICAL") { level = .error }
+            if line.range(of: #": (file not in .+|sizes differ)$"#, options: .regularExpression) != nil { level = .info }
+            else if line.hasPrefix("ERROR") || line.hasPrefix("CRITICAL") { level = .error }
             else if line.hasPrefix("WARNING") { level = .warning }
             else { level = .info }
             if let colon = line.range(of: ": "), line[..<colon.lowerBound].allSatisfy({ $0.isUppercase || $0 == " " }) {

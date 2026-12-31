@@ -20,7 +20,7 @@ Built on [rclone](https://rclone.org).
   contents needs a Synology NAS, and can be slow with large files. You can then copy single files either way, update a
   whole side, or sync both.
 - **Merge folders:** when you copy a folder to a place that already has it, on the server or on your computer, you can add only
-  the missing files. The app then checks that every file is there.
+  the missing files (**Merge**), or also overwrite the ones that are there (**Replace**). Nothing is deleted.
 - **Names with ä, ö, é…:** these can be stored in two ways that look the same, and most servers take them for different
   names. Files are always copied into the folder that's there already, however its name is stored, and new names on the
   server are written the standard way.

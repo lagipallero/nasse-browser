@@ -37,12 +37,22 @@ extension NSPasteboard.PasteboardType {
     static let nasseRemoteItem = NSPasteboard.PasteboardType("local.nasse-browser.remote-item")
 }
 
+/// What the items that are dragged out of the window together have in common.
+@MainActor final class DragOut {
+    var folders = 0
+    /// For all of them.
+    var choice: BrowserController.ExistingFolder?
+    var isStopped = false
+    nonisolated init() {}
+}
+
 /// Drag source for a remote item. To Finder it is a file promise (dropping downloads the item);
 /// inside the browser it carries the remote path so the drop becomes a server-side move/copy.
 final class RemoteFilePromiseProvider: NSFilePromiseProvider {
     var remotePath = ""
     var itemName = ""
     var isDir = false
+    var drag = DragOut()
 
     override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
         var types = super.writableTypes(for: pasteboard)

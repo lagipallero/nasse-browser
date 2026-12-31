@@ -35,6 +35,10 @@ final class BrowserController: NSObject, ObservableObject {
     private var suppressExpansionTracking = false
     private var loadingCount = 0 { didSet { isLoading = loadingCount > 0 } }
     private var contextItems: [RemoteItem] = []
+    /// For the items that are dragged next.
+    private var drag = DragOut()
+    /// The last question about a folder that was dragged out of the window.
+    private var asking: Task<Void, Never>?
     private var namesEditable = true
     private var showsLinkSymbols = UserDefaults.standard.bool(forKey: PrefKey.showLinkSymbols)
 
@@ -961,40 +965,62 @@ final class BrowserController: NSObject, ObservableObject {
         if let w = outlineView.window { panel.beginSheetModal(for: w, completionHandler: handler) } else { handler(panel.runModal()) }
     }
 
-    /// Downloads items into a local folder, picking "name 2" etc. instead of overwriting. Folders that
-    /// are there already can be merged.
-    func download(_ items: [RemoteItem], to folder: URL) {
-        func existing(_ item: RemoteItem) -> URL? {
-            var dir: ObjCBool = false
-            let url = folder.appendingPathComponent(item.name)
-            if !LocalFiles.followsLinks && LocalFiles.isLink(url) { return nil }
-            return item.isDir && FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue ? url : nil
+    /// What to do with a folder that's on this Mac already. Nothing is ever deleted.
+    enum ExistingFolder {
+        /// Only add the files that aren't there yet.
+        case merge
+        /// Also overwrite the others.
+        case replace
+        case keepBoth
+    }
+
+    private func localFolder(_ name: String, in folder: URL) -> URL? {
+        var dir: ObjCBool = false
+        let url = folder.appendingPathComponent(name)
+        if !LocalFiles.followsLinks && LocalFiles.isLink(url) { return nil }
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue ? url : nil
+    }
+
+    /// Nil: stop.
+    private func askAboutExisting(_ name: String, in folder: URL, several: Bool) async -> (choice: ExistingFolder, forAll: Bool)? {
+        let alert = NSAlert()
+        alert.messageText = "A folder named “\(name)” already exists in “\(folder.lastPathComponent)” on this Mac."
+        alert.informativeText = "Merge copies only the files that aren’t there yet, and then checks that all of them are there. Replace also overwrites the files that are there. Keep Both downloads it as a new folder. Nothing is deleted."
+        for title in ["Merge", "Replace", "Keep Both", "Stop"] { alert.addButton(withTitle: title) }
+        if several {
+            alert.showsSuppressionButton = true
+            alert.suppressionButton?.title = "Apply to all"
         }
+        let choice: ExistingFolder
+        switch await present(alert) {
+        case .alertFirstButtonReturn: choice = .merge
+        case .alertSecondButtonReturn: choice = .replace
+        case .alertThirdButtonReturn: choice = .keepBoth
+        default: return nil
+        }
+        return (choice, alert.suppressionButton?.state == .on)
+    }
+
+    /// Downloads items into a local folder, picking "name 2" etc. instead of overwriting. Folders that
+    /// are there already can be merged or replaced.
+    func download(_ items: [RemoteItem], to folder: URL) {
+        func existing(_ item: RemoteItem) -> URL? { item.isDir ? localFolder(item.name, in: folder) : nil }
         Task {
-            let conflicts = items.filter { existing($0) != nil }.count
-            var merges: Bool?
-            var toMerge: Set<String> = []
-            for item in items where existing(item) != nil {
-                var merge = merges
-                if merge == nil {
-                    let alert = NSAlert()
-                    alert.messageText = "A folder named “\(item.name)” already exists in “\(folder.lastPathComponent)” on this Mac."
-                    alert.informativeText = "Merge copies only the files that aren’t there yet, and then checks that all of them are there. Keep Both downloads it as a new folder. Nothing is replaced or deleted."
-                    for title in ["Merge", "Keep Both", "Stop"] { alert.addButton(withTitle: title) }
-                    if conflicts > 1 {
-                        alert.showsSuppressionButton = true
-                        alert.suppressionButton?.title = "Apply to all"
-                    }
-                    let answer = await present(alert)
-                    guard answer == .alertFirstButtonReturn || answer == .alertSecondButtonReturn else { return }
-                    merge = answer == .alertFirstButtonReturn
-                    if alert.suppressionButton?.state == .on { merges = merge }
+            let conflicts = items.filter { existing($0) != nil }
+            var forAll: ExistingFolder?
+            var choices: [Data: ExistingFolder] = [:]
+            for item in conflicts {
+                var choice = forAll
+                if choice == nil {
+                    guard let answer = await askAboutExisting(item.name, in: folder, several: conflicts.count > 1) else { return }
+                    choice = answer.choice
+                    if answer.forAll { forAll = choice }
                 }
-                if merge == true { toMerge.insert(item.path) }
+                choices[Spelling.id(item.path)] = choice
             }
             for item in items {
-                if toMerge.contains(item.path), let dest = existing(item) {
-                    startDownload(path: item.path, isDir: true, to: dest, merge: true, completion: nil)
+                if let choice = choices[Spelling.id(item.path)], choice != .keepBoth, let dest = existing(item) {
+                    startDownload(path: item.path, isDir: true, to: dest, existing: choice, completion: nil)
                 } else {
                     startDownload(path: item.path, isDir: item.isDir, to: LocalFiles.uniqueURL(in: folder, name: item.name), completion: nil)
                 }
@@ -1002,18 +1028,54 @@ final class BrowserController: NSObject, ObservableObject {
         }
     }
 
+    /// Something was dragged out of the window, e.g. to Finder, which wants it at `url`. If the name is taken
+    /// there, Finder has picked another one already, like "name 2".
+    fileprivate func downloadDragged(path: String, name: String, isDir: Bool, drag: DragOut, to url: URL,
+                                     completion: @escaping (Error?) -> Void) {
+        func start() {
+            var called = false
+            startDownload(path: path, isDir: isDir, to: url) { ok, message in
+                guard !called else { return }
+                called = true
+                completion(ok ? nil : RcError(message: message ?? "Download failed."))
+            }
+        }
+        let nothing = CocoaError(.userCancelled)        // Finder needn't wait: nothing comes to `url`
+        let folder = url.deletingLastPathComponent()
+        guard !drag.isStopped else { return completion(nothing) }
+        guard isDir, url.lastPathComponent != name, let there = localFolder(name, in: folder) else { return start() }
+        // One question at a time.
+        let previous = asking
+        asking = Task {
+            await previous?.value
+            if drag.choice == nil && !drag.isStopped {
+                NSApp.activate(ignoringOtherApps: true)
+                let answer = await askAboutExisting(name, in: folder, several: drag.folders > 1)
+                if answer == nil { drag.isStopped = true }
+                if let answer, !answer.forAll { return go(answer.choice) }
+                drag.choice = answer?.choice
+            }
+            go(drag.isStopped ? nil : drag.choice)
+        }
+        func go(_ choice: ExistingFolder?) {
+            if choice == .keepBoth { return start() }
+            completion(nothing)
+            if let choice { startDownload(path: path, isDir: true, to: there, existing: choice, completion: nil) }
+        }
+    }
+
     /// Downloads one remote item to exactly `dest` (file or folder URL).
     /// Files stream through rclone's local HTTP server so an interrupted download can continue
     /// byte by byte; folders use an rclone sync job (a resumed job skips finished files).
-    func startDownload(path: String, isDir: Bool, to dest: URL, merge: Bool = false, completion: ((Bool, String?) -> Void)?) {
+    func startDownload(path: String, isDir: Bool, to dest: URL, existing: ExistingFolder? = nil, completion: ((Bool, String?) -> Void)?) {
         guard isDir else {
             TransferManager.shared.startFileDownload(remotePath: path, to: dest, onFinish: completion)
             return
         }
         try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
         var params: [String: Any] = ["srcFs": RemotePath.fs(path), "dstFs": dest.path, "createEmptySrcDirs": true]
-        if merge {
-            params["_config"] = ["IgnoreExisting": true]
+        if let existing {
+            params["_config"] = [existing == .merge ? "IgnoreExisting" : "IgnoreTimes": true]
             // rclone doesn't see what's behind symbolic links on this Mac, and would write through them.
             let links = CopyCheck.symbolicLinkNames(in: dest).flatMap(Spelling.variants).map(CopyCheck.filterRule)
             if !links.isEmpty { params["_filter"] = ["ExcludeRule": links.flatMap { [$0, $0 + "/**"] }] }
@@ -1081,12 +1143,12 @@ final class BrowserController: NSObject, ObservableObject {
                     method = "sync/copy"
                     params = ["srcFs": source.path, "dstFs": RemotePath.fs(dest), "createEmptySrcDirs": true,
                               "_filter": ["ExcludeRule": [".DS_Store", "._*"]]]
-                    if place.merge { params["_config"] = ["IgnoreExisting": true] }
                 } else {
                     method = "operations/copyfile"
                     params = ["srcFs": source.deletingLastPathComponent().path, "srcRemote": source.lastPathComponent,
                               "dstFs": RemotePath.rootFs, "dstRemote": dest]
                 }
+                params["_config"] = place.config
                 TransferManager.shared.startJob(kind: .upload, name: url.lastPathComponent, isFolder: isDir,
                                              source: (url.path as NSString).abbreviatingWithTildeInPath,
                                              destination: RemotePath.display(dirPath),
@@ -1106,23 +1168,23 @@ final class BrowserController: NSObject, ObservableObject {
             guard let allowed = await resolveConflicts(items.map { (RemotePath.name($0.path), $0.isDir) }, in: dirPath, canMerge: copy) else { return }
             for item in items {
                 guard let place = allowed[Spelling.id(RemotePath.name(item.path))] else { continue }
-                moveOrCopy(path: item.path, isDir: item.isDir, to: RemotePath.join(dirPath, place.name), copy: copy, merge: place.merge)
+                moveOrCopy(path: item.path, isDir: item.isDir, to: RemotePath.join(dirPath, place.name), copy: copy, config: place.config)
             }
         }
     }
 
-    private func moveOrCopy(path: String, isDir: Bool, to dest: String, copy: Bool, merge: Bool = false) {
+    private func moveOrCopy(path: String, isDir: Bool, to dest: String, copy: Bool, config: [String: Any]? = nil) {
         let method: String
         var params: [String: Any]
         if isDir {
             method = copy ? "sync/copy" : "sync/move"
             params = ["srcFs": RemotePath.fs(path), "dstFs": RemotePath.fs(dest), "createEmptySrcDirs": true]
             if !copy { params["deleteEmptySrcDirs"] = true }
-            if merge { params["_config"] = ["IgnoreExisting": true] }
         } else {
             method = copy ? "operations/copyfile" : "operations/movefile"
             params = ["srcFs": RemotePath.rootFs, "srcRemote": path, "dstFs": RemotePath.rootFs, "dstRemote": dest]
         }
+        params["_config"] = config
         let srcDir = RemotePath.parent(path), dstDir = RemotePath.parent(dest)
         TransferManager.shared.startJob(kind: copy ? .copy : .move, name: RemotePath.name(path), isFolder: isDir,
                                      source: RemotePath.display(path), destination: RemotePath.display(dest),
@@ -1272,6 +1334,11 @@ final class BrowserController: NSObject, ObservableObject {
         var name: String
         /// Only add the files that aren't there yet.
         var merge = false
+        /// Overwrite what's there.
+        var replace = false
+
+        /// (rclone would skip files that have the same size, and when moving, delete the original.)
+        var config: [String: Any]? { merge ? ["IgnoreExisting": true] : replace ? ["IgnoreTimes": true] : nil }
     }
 
     /// Asks what to do with names that already exist. Returns the items to go ahead with, or nil to stop.
@@ -1325,7 +1392,7 @@ final class BrowserController: NSObject, ObservableObject {
             }
             switch choice {
             case .merge: allowed[Spelling.id(item.name)] = UploadPlace(name: there.name, merge: true)
-            case .replace: allowed[Spelling.id(item.name)] = UploadPlace(name: there.name)
+            case .replace: allowed[Spelling.id(item.name)] = UploadPlace(name: there.name, replace: true)
             case .skip: continue
             default: return nil
             }
@@ -1486,7 +1553,14 @@ extension BrowserController: NSOutlineViewDataSource {
         provider.remotePath = item.path
         provider.itemName = item.name
         provider.isDir = item.isDir
+        provider.drag = drag
+        if item.isDir { drag.folders += 1 }
         return provider
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint,
+                     forItems draggedItems: [Any]) {
+        drag = DragOut()        // for the next one
     }
 
     // Drop target
@@ -1683,15 +1757,10 @@ extension BrowserController: NSFilePromiseProviderDelegate {
             completionHandler(nil)
             return
         }
-        let path = p.remotePath, isDir = p.isDir
+        let path = p.remotePath, name = p.itemName, isDir = p.isDir, drag = p.drag
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                var called = false
-                BrowserController.shared.startDownload(path: path, isDir: isDir, to: url) { ok, message in
-                    guard !called else { return }
-                    called = true
-                    completionHandler(ok ? nil : RcError(message: message ?? "Download failed."))
-                }
+                BrowserController.shared.downloadDragged(path: path, name: name, isDir: isDir, drag: drag, to: url, completion: completionHandler)
             }
         }
     }

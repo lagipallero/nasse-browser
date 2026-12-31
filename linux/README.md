@@ -62,7 +62,7 @@ The features match the Mac version:
 - **Hidden folders:** right-click → Hide Folder. **View → Show Hidden Items** (Ctrl+Shift+.) shows them again.
 - **Folder sizes:** right-click → Get Folder Size. The app remembers it and updates it after your transfers.
 - **Merge folders:** when a folder is already there, **Merge** copies only the missing files, and then checks that all of them
-  are there. Nothing is replaced or deleted.
+  are there. **Replace** also overwrites the ones that are there. Nothing is deleted.
 - **Names with ä, ö, é…:** these can be stored in two ways that look the same, and most servers take them for different
   names. Files are always copied into the folder that's there already, however its name is stored, and new names on the
   server are written the standard way.

@@ -177,6 +177,17 @@ final class Transfer: ObservableObject, Identifiable {
         return (params["_config"] as? [String: Any])?["IgnoreExisting"] as? Bool == true
     }
 
+    /// Overwrites the files of a folder that is there ("Replace"), also those with the same size, which
+    /// rclone would skip.
+    fileprivate var replaces: Bool {
+        guard isFolderCopy, givenPlan == nil, case .job(_, let params) = engine else { return false }
+        return (params["_config"] as? [String: Any])?["IgnoreTimes"] as? Bool == true
+    }
+
+    /// Replacing: when the files were modified that were there before. Resuming skips those that aren't
+    /// the same ones any more. (Nil: not known yet.)
+    fileprivate var before: [Data: String]?
+
     /// Merging: the files that weren't there before, which are the ones it copies. (Nil: not known yet.)
     fileprivate var added: Set<Data>?
     @Published fileprivate(set) var lookingForMissing = false
@@ -545,6 +556,7 @@ final class TransferManager: ObservableObject {
                 let run = t.runNumber
                 let isStopped = { t.runNumber != run || !t.isRunning || t.cancelRequested || t.restartRequested || t.pausedForConnection }
                 var plan = CopyPlan()
+                var notReplaced: [String]?
                 do {
                     if t.isFolder {
                         t.lookingForMissing = t.addsOnly && t.added == nil
@@ -559,6 +571,16 @@ final class TransferManager: ObservableObject {
                         guard t.runNumber == run, t.isRunning else { return }
                         t.added = Set(missing.map(Spelling.id))
                     }
+                    if t.replaces && t.different.isEmpty {
+                        let now = try await modificationDates(params, client, isStopped: isStopped)
+                        if let before = t.before {
+                            let sameSize = try await listDifferences(plan, params, client, matching: true, isStopped: isStopped).same
+                            notReplaced = sameSize.filter { !Self.isReplaced($0, before: before, now: now) }
+                        }
+                        guard t.runNumber == run, t.isRunning else { return }
+                        if isStopped() { throw CancellationError() }
+                        t.before = t.before ?? now
+                    }
                 } catch {
                     guard t.runNumber == run, t.isRunning else { return }
                     if t.restartRequested && !t.cancelRequested { rerun(t) } else { handleFailure(t, error.localizedDescription) }
@@ -570,8 +592,16 @@ final class TransferManager: ObservableObject {
                 var config = t.different.isEmpty ? params["_config"] as? [String: Any] ?? [:] : ["IgnoreTimes": true]
                 if plan.standardNames { config["NameTransform"] = ["all,nfc"] }
                 if !config.isEmpty { p["_config"] = config }
+                var runs = t.isFolder ? plan.runs(p, files: t.different) : [(.init(), p)]
+                if let notReplaced {
+                    // First the files that aren't there or have another size, and then the rest of the others.
+                    let others = notReplaced.isEmpty ? [] : plan.runs(p, files: notReplaced)
+                    config["IgnoreTimes"] = nil
+                    p["_config"] = config
+                    runs = plan.runs(p) + others
+                }
                 do {
-                    let r = try await start(method, t.isFolder ? plan.runs(p, files: t.different) : [(.init(), p)], client)
+                    let r = try await start(method, runs, client)
                     guard let id = (r["jobid"] as? NSNumber)?.intValue else {
                         finish(t, .failed("rclone did not return a job id."))
                         return
@@ -627,7 +657,7 @@ final class TransferManager: ObservableObject {
             return try await client.call("job/batch", ["_async": true, "concurrency": 1,
                                                        "inputs": folders + runs.map { $0.params.merging(["_path": method]) { $1 } }])
         } catch let e as RcError where e.isNotFound {
-            throw RcError(message: "This folder has names with letters like “ä” stored in different ways, and copying it needs a newer version of rclone. Update it with “brew upgrade rclone”, and then quit and reopen nasse-browser.")
+            throw RcError(message: "This folder has to be copied in several parts, e.g. because it has names with letters like “ä” stored in different ways. That needs a newer version of rclone. Update it with “brew upgrade rclone”, and then quit and reopen nasse-browser.")
         }
     }
 
@@ -1109,14 +1139,14 @@ final class TransferManager: ObservableObject {
         guard case .job(_, let params) = t.engine else { return .complete }
         if case .mac(let folder) = t.copies?.original {
             t.skippedLinks = await Task.detached { CopyCheck.symbolicLinks(in: folder) }.value
-        } else if t.addsOnly, t.kind == .download, let filter = params["_filter"] as? [String: [String]] {
+        } else if t.kind == .download, let filter = params["_filter"] as? [String: [String]] {
             t.skippedLinks = (filter["ExcludeRule"]?.count ?? 0) / 2          // see startDownload()
         }
         var tries = 0
         while true {
             do {
                 guard let client = AppModel.shared.client else { throw RcError(message: "Not connected to rclone.") }
-                var (missing, differ) = try await listDifferences(t.plan ?? CopyPlan(), params, client) { Task.isCancelled }
+                var (missing, differ, _) = try await listDifferences(t.plan ?? CopyPlan(), params, client) { Task.isCancelled }
                 if t.addsOnly {
                     // What was there before the merge may differ, but what it copied may not.
                     let added = t.added ?? []
@@ -1138,22 +1168,44 @@ final class TransferManager: ObservableObject {
         }
     }
 
-    /// The files of a folder that aren't in the copy, or have another size there. rclone lists both
-    /// sides itself, so names and filters work the same way as when it copies them.
-    private func listDifferences(_ plan: CopyPlan, _ params: [String: Any], _ client: RcClient,
-                                 isStopped: @escaping () -> Bool) async throws -> (missing: [String], differ: [String]) {
+    /// When the files in the copy were modified, by their names in the standard way.
+    private func modificationDates(_ params: [String: Any], _ client: RcClient, isStopped: @escaping () -> Bool) async throws -> [Data: String] {
+        guard try await copyExists(params, client) else { return [:] }
+        let status = try await finishedJob("operations/list", [
+            "fs": params["dstFs"] ?? "", "remote": "", "_config": ["Checkers": 16],
+            "opt": ["recurse": true, "filesOnly": true, "noMimeType": true],
+        ], client, isStopped: isStopped)
+        guard (status["success"] as? Bool) == true else { throw RcError(message: RcClient.tidy(status["error"] as? String ?? "The folder can’t be listed.")) }
+        let files = ((status["output"] as? [String: Any])?["list"] as? [[String: Any]] ?? []).compactMap { e in
+            (e["Path"] as? String).map { (Data(Spelling.standard($0).utf8), e["ModTime"] as? String ?? "") }
+        }
+        return Dictionary(files, uniquingKeysWith: { _, _ in "" })      // "": can't tell
+    }
+
+    private static func isReplaced(_ file: String, before: [Data: String], now: [Data: String]) -> Bool {
+        let id = Data(Spelling.standard(file).utf8)
+        guard let date = now[id], !date.isEmpty, before[id] != "" else { return false }
+        return date != before[id]
+    }
+
+    /// The files of a folder that aren't in the copy, or have another size there, or (`matching`) the same
+    /// one. rclone lists both sides itself, so names and filters work the same way as when it copies them.
+    private func listDifferences(_ plan: CopyPlan, _ params: [String: Any], _ client: RcClient, matching: Bool = false,
+                                 isStopped: @escaping () -> Bool) async throws -> (missing: [String], differ: [String], same: [String]) {
         var p = params.filter { ["srcFs", "dstFs", "_filter"].contains($0.key) }
         for key in ["oneWay", "missingOnDst", "differ", "error"] { p[key] = true }
+        if matching { p["match"] = true }
         p["_config"] = ["SizeOnly": true]
         let runs = plan.runs(p)
         let status = try await finishedJob("operations/check", runs, client, isStopped: isStopped)
         let out = status["output"] as? [String: Any] ?? [:]
         let results = runs.count == 1 ? [out] : out["results"] as? [[String: Any]] ?? []
         guard results.count == runs.count else { throw RcError(message: RcClient.tidy(status["error"] as? String ?? "The folders can’t be compared.")) }
-        var missing: [String] = [], differ: [String] = []
+        var missing: [String] = [], differ: [String] = [], same: [String] = []
         for (run, out) in zip(runs, results) {
-            if (out["success"] as? Bool) == true { continue }
             func names(_ key: String) -> [String] { out[key] as? [String] ?? [] }
+            same += names("match").map { RemotePath.join(run.part.source, $0) }
+            if (out["success"] as? Bool) == true { continue }
             let result = out["status"] as? String ?? out["error"] as? String ?? status["error"] as? String ?? ""
             // If a folder couldn't be listed, its files count as missing too. Then the result
             // tells the error instead of the number of differences.
@@ -1161,7 +1213,7 @@ final class TransferManager: ObservableObject {
             missing += names("missingOnDst").map { RemotePath.join(run.part.source, $0) }
             differ += names("differ").map { RemotePath.join(run.part.source, $0) }
         }
-        return (missing, differ)
+        return (missing, differ, same)
     }
 
     private func finishedJob(_ method: String, _ params: [String: Any], _ client: RcClient,

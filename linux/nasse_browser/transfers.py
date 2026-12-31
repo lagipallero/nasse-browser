@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QProgress
                                QScrollArea, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from . import applog
-from .checks import (BOTH, OFFLINE, STOPPED, UNAVAILABLE, UNKNOWN, Checksums, CopiedFile, Copies, finished_runs, is_skipped, list_differences,
-                     local_files, modified, server_files, start_runs, symbolic_links, walk)
+from .checks import (BOTH, OFFLINE, STOPPED, UNAVAILABLE, UNKNOWN, Checksums, CopiedFile, Copies, finished_runs, is_replaced, is_skipped,
+                     list_differences, local_files, modification_dates, modified, server_files, start_runs, symbolic_links, walk)
 from .connection import Connection
 from .copyplan import CopyPlan, NameTree, Part, inside, takes_names_for_same
 from .dsm import Stopped
@@ -91,6 +91,9 @@ class Transfer:
         # and those that were there and aren't the same. The latter are left alone.
         self.added: set[str] | None = None
         self.looking_for_missing = False
+        # Replacing: when the files were modified that were there before. Resuming skips those that aren't the same
+        # ones any more. (None: not known yet.)
+        self.before: dict[str, str] | None = None
         self.existing_differ: list[str] = []
         # Folders: which parts are copied by themselves (None: not known yet), and files that can't be in the copy,
         # because another one's name looks the same (see CopyPlan).
@@ -130,6 +133,13 @@ class Transfer:
     def adds_only(self) -> bool:
         """Only adds files that aren't there yet ("Merge"). Those that are may differ."""
         return self.engine[0] == "job" and bool((self.engine[2].get("_config") or {}).get("IgnoreExisting"))
+
+    @property
+    def replaces(self) -> bool:
+        """Overwrites the files of a folder that is there ("Replace"), also those with the same size, which rclone
+        would skip."""
+        return (self.is_folder_copy and self.given_plan is None and self.engine[0] == "job"
+                and bool((self.engine[2].get("_config") or {}).get("IgnoreTimes")))
 
     @property
     def needs_attention(self) -> bool:
@@ -479,12 +489,28 @@ class TransferManager(QObject):
                         raise Stopped()
                     t.added = added
                 t.looking_for_missing = False
+                not_replaced = None
+                if t.replaces and not t.different:
+                    now = modification_dates(params, client, not_wanted)
+                    if t.before is not None:
+                        same_size = list_differences(plan, params, client, not_wanted, matching=True)[2]
+                        not_replaced = [f for f in same_size if not is_replaced(f, t.before, now)]
+                    if not_wanted():
+                        raise Stopped()
+                    if t.before is None:
+                        t.before = now
                 # Damaged copies can have the right size, and then rclone would skip them.
                 config = {"IgnoreTimes": True} if t.different else dict(params.get("_config") or {})
                 if plan.standard_names:
                     config["NameTransform"] = ["all,nfc"]
                 p = {**params, "_config": config} if config else params
-                return start_runs(client, method, plan.runs(p, t.different) if t.is_folder else [(Part(), p)])
+                runs = plan.runs(p, t.different) if t.is_folder else [(Part(), p)]
+                if not_replaced is not None:
+                    # First the files that aren't there or have another size, and then the rest of the others.
+                    others = plan.runs(p, not_replaced) if not_replaced else []
+                    skipping = {k: v for k, v in config.items() if k != "IgnoreTimes"}
+                    runs = plan.runs({**params, "_config": skipping}) + others
+                return start_runs(client, method, runs)
 
             def started(r):
                 job, following = r
@@ -1095,7 +1121,7 @@ class TransferManager(QObject):
         params = t.engine[2]
         if t.copies and t.copies.original.is_local:
             t.skipped_links = len(symbolic_links(t.copies.original.path))
-        elif t.adds_only and t.kind == DOWNLOAD:
+        elif t.kind == DOWNLOAD:
             t.skipped_links = len((params.get("_filter") or {}).get("ExcludeRule") or []) // 2     # see download_to()
         tries = 0
         while True:
@@ -1103,7 +1129,7 @@ class TransferManager(QObject):
                 client = self.conn.client
                 if client is None:
                     raise RcError("Not connected to rclone.")
-                missing, differ = list_differences(t.plan or CopyPlan(), params, client, cancel.is_set)
+                missing, differ, _ = list_differences(t.plan or CopyPlan(), params, client, cancel.is_set)
                 before: list[str] = []
                 if t.adds_only:
                     # What was there before the merge may differ, but what it copied may not.

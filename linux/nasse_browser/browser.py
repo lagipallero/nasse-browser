@@ -31,6 +31,10 @@ from .util import (CACHE_DIR, fmt_bytes, fmt_count, fmt_date, fmt_speed_fixed, h
 
 EXPAND_LIMIT = 500
 
+# For rclone, when an item is there already. (Without the second one it would skip files that have the same size, and
+# when moving, delete the original.)
+CONFIGS = {"merge": {"IgnoreExisting": True}, "replace": {"IgnoreTimes": True}}
+
 
 def _dot(color: str) -> QIcon:
     pm = QPixmap(12, 12)
@@ -1080,7 +1084,8 @@ class BrowserWindow(QMainWindow):
             self.download(nodes, Path(folder))
 
     def download(self, nodes: list[Node], folder: Path | None = None) -> None:
-        """Picks "name (2)" etc. instead of overwriting. Folders that are there already can be merged."""
+        """Picks "name (2)" etc. instead of overwriting. Folders that are there already can be merged or
+        replaced."""
         folder = folder or self.settings.download_folder()
         folder.mkdir(parents=True, exist_ok=True)
 
@@ -1091,16 +1096,18 @@ class BrowserWindow(QMainWindow):
             return there if n.is_dir and there.is_dir() else None
 
         conflicts = [n for n in nodes if existing(n)]
-        merge: set[str] = set()
+        choices: dict[str, str] = {}
         for i, n in enumerate(conflicts):
             box = QMessageBox(QMessageBox.Question, "Folder exists", f"A folder named “{n.name}” already exists in "
                               f"“{folder.name}” on this computer.", parent=self)
             box.setInformativeText("Merge copies only the files that aren’t there yet, and then checks that all of them are "
-                                   "there. Keep Both downloads it as a new folder. Nothing is replaced or deleted.")
-            merge_btn = box.addButton("Merge", QMessageBox.AcceptRole)
-            both = box.addButton("Keep Both", QMessageBox.ActionRole)
+                                   "there. Replace also overwrites the files that are there. Keep Both downloads it as a new "
+                                   "folder. Nothing is deleted.")
+            merge = box.addButton("Merge", QMessageBox.AcceptRole)
+            buttons = {merge: "merge", box.addButton("Replace", QMessageBox.DestructiveRole): "replace",
+                       box.addButton("Keep Both", QMessageBox.ActionRole): "both"}
             box.setEscapeButton(box.addButton("Stop", QMessageBox.RejectRole))
-            box.setDefaultButton(merge_btn)
+            box.setDefaultButton(merge)
             # (Kept in a variable: Python would delete the checkbox while the dialog still shows it.)
             to_all = QCheckBox("Apply to all", box)
             if len(conflicts) > 1:
@@ -1108,29 +1115,31 @@ class BrowserWindow(QMainWindow):
             else:
                 to_all.hide()
             box.exec()
-            if box.clickedButton() not in (merge_btn, both):
+            choice = buttons.get(box.clickedButton())
+            if choice is None:
                 return
             rest = conflicts[i:] if to_all.isChecked() else [n]
-            if box.clickedButton() is merge_btn:
-                merge |= {x.path for x in rest}
+            choices.update((x.path, choice) for x in rest)
             if len(rest) > 1:
                 break
         for n in nodes:
-            if n.path in merge:
-                self._start_download(n, existing(n), merge=True)
+            choice = choices.get(n.path, "both")
+            if choice != "both":
+                self._start_download(n, existing(n), choice)
             else:
                 # A leftover <name>.nassepart from an interrupted download is continued, not duplicated.
                 self._start_download(n, unique_path(folder, n.name))
 
-    def _start_download(self, n: Node, dest: Path, merge: bool = False) -> None:
+    def _start_download(self, n: Node, dest: Path, existing: str = "") -> None:
+        """`existing`: "merge" or "replace", for a folder that's there already."""
         copies = local_copies(dest, n.path, upload=False)
         if not n.is_dir:
             self.tm.start_file_download(n.path, dest, copies=copies)
             return
         dest.mkdir(parents=True, exist_ok=True)
         params = {"srcFs": rfs(n.path), "dstFs": str(dest), "createEmptySrcDirs": True}
-        if merge:
-            params["_config"] = {"IgnoreExisting": True}
+        if existing:
+            params["_config"] = CONFIGS[existing]
             # rclone doesn't see what's behind symbolic links on this computer, and would write through them.
             links = [filter_rule(name) for name in symbolic_links(str(dest))]
             if links:
@@ -1179,11 +1188,11 @@ class BrowserWindow(QMainWindow):
                                   "will be uploaded."):
             return
 
-        def go(allowed: dict[str, tuple[str, bool]]):
+        def go(allowed: dict[str, tuple[str, str]]):
             for p in local:
                 if p.name not in allowed:
                     continue
-                name, merge = allowed[p.name]
+                name, existing = allowed[p.name]
                 dest = rjoin(dir_path, name)
                 # What a link points to. (rclone doesn't follow links to files.)
                 source = Path(os.path.realpath(p)) if p.is_symlink() else p
@@ -1196,11 +1205,11 @@ class BrowserWindow(QMainWindow):
                     method = "sync/copy"
                     params = {"srcFs": str(source), "dstFs": rfs(dest), "createEmptySrcDirs": True,
                               "_filter": {"ExcludeRule": [".DS_Store", "._*"]}}
-                    if merge:
-                        params["_config"] = {"IgnoreExisting": True}
                 else:
                     method = "operations/copyfile"
                     params = {"srcFs": str(source.parent), "srcRemote": source.name, "dstFs": rfs(), "dstRemote": dest}
+                if existing:
+                    params["_config"] = CONFIGS[existing]
                 self.tm.start_job(UPLOAD, p.name, p.is_dir(), tilde(p), rdisplay(dir_path), method, params,
                                   on_finish=refresh, copies=local_copies(source, dest, upload=True))
 
@@ -1220,25 +1229,25 @@ class BrowserWindow(QMainWindow):
         if not items:
             return
 
-        def go(allowed: dict[str, tuple[str, bool]]):
+        def go(allowed: dict[str, tuple[str, str]]):
             for path, is_dir in items:
                 if rname(path) in allowed:
-                    name, merge = allowed[rname(path)]
-                    self._move_or_copy(path, is_dir, rjoin(dir_path, name), copy, merge)
+                    name, existing = allowed[rname(path)]
+                    self._move_or_copy(path, is_dir, rjoin(dir_path, name), copy, existing)
 
         self._resolve_conflicts([(rname(p), d) for p, d in items], dir_path, copy, go)
 
-    def _move_or_copy(self, path: str, is_dir: bool, dest: str, copy: bool, merge: bool = False) -> None:
+    def _move_or_copy(self, path: str, is_dir: bool, dest: str, copy: bool, existing: str = "") -> None:
         if is_dir:
             method = "sync/copy" if copy else "sync/move"
             params = {"srcFs": rfs(path), "dstFs": rfs(dest), "createEmptySrcDirs": True}
             if not copy:
                 params["deleteEmptySrcDirs"] = True
-            if merge:
-                params["_config"] = {"IgnoreExisting": True}
         else:
             method = "operations/copyfile" if copy else "operations/movefile"
             params = {"srcFs": rfs(), "srcRemote": path, "dstFs": rfs(), "dstRemote": dest}
+        if existing:
+            params["_config"] = CONFIGS[existing]
         src_dir, dst_dir = rparent(path), rparent(dest)
 
         def refresh(ok):
@@ -1452,7 +1461,7 @@ class BrowserWindow(QMainWindow):
             box.setDefaultButton(cancel)
             box.exec()
             if box.clickedButton() is upload:
-                proceed({n: (new_name(n, new), False) for n in new})
+                proceed({n: (new_name(n, new), "") for n in new})
 
         # Always ask the server: the list on screen may be out of date.
         run_async(lambda: {nfc(e.get("Name") or "") for e in
@@ -1461,8 +1470,8 @@ class BrowserWindow(QMainWindow):
 
     def _resolve_conflicts(self, items: list[tuple[str, bool]], dir_path: str, can_merge: bool, proceed,
                            upload: bool = False) -> None:
-        """Asks what to do with names that already exist, then calls proceed({name: (name there, merge)}) with the
-        items to go ahead with. `items`: (name, is it a folder)."""
+        """Asks what to do with names that already exist, then calls proceed({name: (name there, "merge",
+        "replace" or "")}) with the items to go ahead with. `items`: (name, is it a folder)."""
         client = self.conn.client
         if client is None:
             return
@@ -1481,7 +1490,7 @@ class BrowserWindow(QMainWindow):
                 if found:
                     existing[name] = (found["Name"], bool(found.get("IsDir")))
                 else:
-                    allowed[name] = (new, False)
+                    allowed[name] = (new, "")
             self._ask_conflicts(items, existing, allowed, dir_path, can_merge, proceed)
 
         def on_screen(_e) -> None:
@@ -1493,7 +1502,7 @@ class BrowserWindow(QMainWindow):
                   ask, on_screen)
 
     def _ask_conflicts(self, items: list[tuple[str, bool]], existing: dict[str, tuple[str, bool]],
-                       allowed: dict[str, tuple[str, bool]], dir_path: str, can_merge: bool, proceed) -> None:
+                       allowed: dict[str, tuple[str, str]], dir_path: str, can_merge: bool, proceed) -> None:
         conflicts = [i for i in items if i[0] in existing]
         # Separate, so that replacing all files doesn't replace folders that should be merged.
         for_all: dict[bool, str] = {}
@@ -1533,7 +1542,7 @@ class BrowserWindow(QMainWindow):
             if choice == "stop":
                 return
             if choice != "skip":
-                allowed[name] = (there, choice == "merge")
+                allowed[name] = (there, choice)
         proceed(allowed)
 
     def _error(self, title: str, e: Exception | str) -> None:
