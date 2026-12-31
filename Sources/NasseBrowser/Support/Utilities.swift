@@ -170,6 +170,22 @@ enum FileTypeInfo {
 // MARK: - Local file naming
 
 enum LocalFiles {
+    static func isLink(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeSymbolicLink
+    }
+
+    /// The setting: whether to use what a link points to.
+    static var followsLinks: Bool { UserDefaults.standard.bool(forKey: PrefKey.followLinks) }
+
+    /// What was chosen in an open panel. The panel follows links by itself, so if they shouldn't be, set
+    /// `resolvesAliases` to `followsLinks`. This then follows only the Finder's aliases.
+    static func chosen(_ panel: NSOpenPanel) -> [URL] {
+        panel.resolvesAliases ? panel.urls : panel.urls.map { url in
+            let isAlias = (try? url.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile) ?? false
+            return isAlias && !isLink(url) ? (try? URL(resolvingAliasFileAt: url)) ?? url : url
+        }
+    }
+
     /// Returns `dir/name`, or `dir/name 2.ext`, `dir/name 3.ext` … if it already exists.
     static func uniqueURL(in dir: URL, name: String) -> URL {
         let fm = FileManager.default

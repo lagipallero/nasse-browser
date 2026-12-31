@@ -10,7 +10,7 @@ from .compare import (COMPARING, CONTENTS, DONE, KIND, LISTING, NOT_COMPARED, ON
                       SYNC_BOTH, TO_LOCAL, TO_SERVER, Comparison, Difference, Report, UpdatePlan, date_text)
 from .icons import file_icon, theme_icon
 from .transfers import ElidedLabel
-from .util import fmt_bytes, fmt_count, fmt_duration, rdisplay, rname, tilde
+from .util import fmt_bytes, fmt_count, fmt_duration, link_options, rdisplay, rname, tilde
 
 GREEN, ORANGE, RED = "#16a34a", "#d97706", "#dc2626"
 ROWS = 300          # shown at first in each section, and added by "Show more"
@@ -138,7 +138,9 @@ class CompareWindow(QWidget):
 
     def _choose(self) -> None:
         text = f"Choose the {'folder' if self.c.is_dir else 'file'} to compare with “{self.c.name}”"
-        path = QFileDialog.getExistingDirectory(self, text) if self.c.is_dir else QFileDialog.getOpenFileName(self, text)[0]
+        options = link_options(self.c.settings)
+        path = QFileDialog.getExistingDirectory(self, text, options=QFileDialog.ShowDirsOnly | options) if self.c.is_dir else \
+            QFileDialog.getOpenFileName(self, text, options=options)[0]
         if path:
             self.c.use([path])
 
@@ -258,9 +260,19 @@ class CompareWindow(QWidget):
             box.addWidget(_label("Stopped", muted=True, center=True))
             self._try_again()
         else:
-            box.addWidget(_label("Compares names, sizes, contents (MD5) and modified dates.\nNothing is copied until you "
-                                 "choose to.", muted=True, center=True))
+            box.addWidget(_label(f"{self._methods()}Nothing is copied until you choose to.", muted=True, center=True))
         box.addStretch()
+
+    def _methods(self) -> str:
+        """What it will compare, as chosen in the settings."""
+        st, folder = self.c.settings, self.c.is_dir
+        # (Files in folders are always matched by name.)
+        found = [text for on, text in ((folder or st.get("compare_names"), "names"), (st.get("compare_sizes"), "sizes"),
+                                       (st.get("compare_contents"), "contents (MD5)"), (st.get("compare_dates"), "modified dates"))
+                 if on]
+        if not found:
+            return ""
+        return "Compares " + " and ".join(filter(None, (", ".join(found[:-1]), found[-1]))) + ".\n"
 
     def _try_again(self) -> None:
         b = QPushButton("Try Again")

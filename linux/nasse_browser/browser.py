@@ -1,6 +1,7 @@
 """The main browser window: folder tree, toolbar with live status, quick search, file actions."""
 from __future__ import annotations
 
+import os
 import uuid
 from pathlib import Path
 
@@ -25,8 +26,8 @@ from .sharelinks import ShareLinks
 from .sharing import SynologySharing
 from .statuspopup import StatusPopup
 from .transfers import COPY, DOWNLOAD, MOVE, UPLOAD, TransferManager
-from .util import (CACHE_DIR, fmt_bytes, fmt_count, fmt_date, fmt_speed_fixed, has_lookalike, new_name, nfc, rdisplay, rfs, rjoin, rname, rparent,
-                   run_async, rwithin, tilde, unique_path, url_encode_path)
+from .util import (CACHE_DIR, fmt_bytes, fmt_count, fmt_date, fmt_speed_fixed, has_lookalike, link_options, new_name, nfc,
+                   rdisplay, rfs, rjoin, rname, rparent, run_async, rwithin, tilde, unique_path, url_encode_path)
 
 EXPAND_LIMIT = 500
 
@@ -1077,6 +1078,8 @@ class BrowserWindow(QMainWindow):
 
         def existing(n: Node) -> Path | None:
             there = Path(existing_local(str(folder / n.name)))
+            if there.is_symlink() and not self.settings.get("follow_links"):
+                return None
             return there if n.is_dir and there.is_dir() else None
 
         conflicts = [n for n in nodes if existing(n)]
@@ -1132,30 +1135,41 @@ class BrowserWindow(QMainWindow):
             return
         target = self.target_folder()
         if folders:
-            d = QFileDialog.getExistingDirectory(self, f"Upload a folder to {rdisplay(target.path)}")
+            d = QFileDialog.getExistingDirectory(self, f"Upload a folder to {rdisplay(target.path)}",
+                                                 options=QFileDialog.ShowDirsOnly | link_options(self.settings))
             paths = [d] if d else []
         else:
-            paths, _ = QFileDialog.getOpenFileNames(self, f"Upload files to {rdisplay(target.path)}")
+            paths, _ = QFileDialog.getOpenFileNames(self, f"Upload files to {rdisplay(target.path)}",
+                                                    options=link_options(self.settings))
         if paths:
             self.upload(paths, target.path)
 
     def upload(self, paths: list[str], dir_path: str) -> None:
+        def leave_out(left: list[Path], others: bool, title: str, text: str) -> bool:
+            """Whether the user wants to upload the others."""
+            box = QMessageBox(QMessageBox.Warning, title, text, parent=self)
+            box.setInformativeText("These won’t be uploaded:\n\n" + "\n".join(f"• {tilde(p)}" for p in left[:6])
+                                   + (f"\n• … and {len(left) - 6} more" if len(left) > 6 else ""))
+            upload = box.addButton("Upload the others", QMessageBox.AcceptRole) if others else None
+            box.addButton(QMessageBox.Cancel if others else QMessageBox.Ok)
+            box.exec()
+            return others and box.clickedButton() is upload
+
+        if not self.settings.get("follow_links"):
+            links = [p for p in map(Path, paths) if p.is_symlink()]
+            paths = [p for p in paths if not Path(p).is_symlink()]
+            if links and not leave_out(links, bool(paths), "Symbolic links", "Symbolic links aren’t uploaded, because following "
+                                       "them is turned off in Settings → Transfers."):
+                return
         # Of items with the same name, from different folders, one would replace the other.
         by_name = {p.name: p for p in map(Path, reversed(paths))}
         local = [p for p in dict.fromkeys(map(Path, paths)) if by_name[p.name] == p]
         if not local:
             return
         left = [p for p in map(Path, paths) if p not in local]
-        if left:
-            box = QMessageBox(QMessageBox.Warning, "Same names", "Some items have the same name.", parent=self)
-            box.setInformativeText("Only the first one of each name will be uploaded. These won’t:\n\n"
-                                   + "\n".join(f"• {tilde(p)}" for p in left[:6])
-                                   + (f"\n• … and {len(left) - 6} more" if len(left) > 6 else ""))
-            others = box.addButton("Upload the others", QMessageBox.AcceptRole)
-            box.addButton(QMessageBox.Cancel)
-            box.exec()
-            if box.clickedButton() is not others:
-                return
+        if left and not leave_out(left, True, "Same names", "Some items have the same name. Only the first one of each name "
+                                  "will be uploaded."):
+            return
 
         def go(allowed: dict[str, tuple[str, bool]]):
             for p in local:
@@ -1163,6 +1177,8 @@ class BrowserWindow(QMainWindow):
                     continue
                 name, merge = allowed[p.name]
                 dest = rjoin(dir_path, name)
+                # What a link points to. (rclone doesn't follow links to files.)
+                source = Path(os.path.realpath(p)) if p.is_symlink() else p
 
                 def refresh(_ok, dest=dest):
                     self.refresh(dir_path)
@@ -1170,15 +1186,15 @@ class BrowserWindow(QMainWindow):
 
                 if p.is_dir():
                     method = "sync/copy"
-                    params = {"srcFs": str(p), "dstFs": rfs(dest), "createEmptySrcDirs": True,
+                    params = {"srcFs": str(source), "dstFs": rfs(dest), "createEmptySrcDirs": True,
                               "_filter": {"ExcludeRule": [".DS_Store", "._*"]}}
                     if merge:
                         params["_config"] = {"IgnoreExisting": True}
                 else:
                     method = "operations/copyfile"
-                    params = {"srcFs": str(p.parent), "srcRemote": p.name, "dstFs": rfs(), "dstRemote": dest}
+                    params = {"srcFs": str(source.parent), "srcRemote": source.name, "dstFs": rfs(), "dstRemote": dest}
                 self.tm.start_job(UPLOAD, p.name, p.is_dir(), tilde(p), rdisplay(dir_path), method, params,
-                                  on_finish=refresh, copies=local_copies(p, dest, upload=True))
+                                  on_finish=refresh, copies=local_copies(source, dest, upload=True))
 
         if self.read_only:
             self._confirm_read_only_upload([p.name for p in local], dir_path, go)

@@ -27,6 +27,13 @@ def _note(text: str) -> QLabel:
     return lbl
 
 
+def _under(text: str) -> QLabel:
+    """A note right under a checkbox, for just that one."""
+    lbl = _note(text)
+    lbl.setIndent(22)
+    return lbl
+
+
 class SettingsDialog(QDialog):
     saved_and_connecting = Signal()
 
@@ -774,12 +781,18 @@ class SettingsDialog(QDialog):
         window = QGroupBox("Compare && Verify window")
         a = QVBoxLayout(window)
         a.addWidget(QLabel("Compare:"))
+        notes = {
+            "compare_contents": "This can be slow with large files. For example, 100 GB of video took about 15 minutes on an "
+                                "M1 Max.",
+            "compare_dates": "You can’t rely on this with most servers: they set the date when a file is uploaded. Different "
+                             "dates are shown, but don’t count as a difference."}
         for text, key in (("File name", "compare_names"), ("Folder name", "compare_folder_names"), ("Size", "compare_sizes"),
                           ("Contents (MD5)", "compare_contents"), ("Modified date", "compare_dates")):
             a.addWidget(self._check(text, key))
+            if key in notes:
+                a.addWidget(_under(notes[key]))
         a.addWidget(_note("The names are those of the file or folder you compare. What’s inside a folder is always matched by "
-                          "name. Different modified dates are shown, but don’t count as a difference: most servers set them "
-                          "when a file is uploaded."))
+                          "name."))
         after = QGroupBox("After transfers")
         b = QVBoxLayout(after)
         b.addWidget(self._check("Check that all files were copied after copying a folder", "verify_folders"))
@@ -840,8 +853,17 @@ class SettingsDialog(QDialog):
         f.addRow(drag_out)
 
         lay = QVBoxLayout(w)
+        links = QGroupBox("Symbolic links")
+        g = QVBoxLayout(links)
+        g.addWidget(self._check("Follow symbolic links", "follow_links"))
+        g.addWidget(_under("⚠ This is an experimental feature. After using it, check that the right files were copied."))
+        g.addWidget(_note("When this is off, links on this computer aren’t uploaded or compared, and downloads aren’t merged into a "
+                         "folder that is a link. Links inside folders are never followed, also when this is on. Links on the "
+                         "server are up to the server."))
+
         lay.addWidget(downloads)
         lay.addWidget(transfers)
+        lay.addWidget(links)
         lay.addStretch()
         return w
 

@@ -82,14 +82,15 @@ DEFAULTS = {
     "auto_show_transfers": True,
     "auto_remove_completed": False,
     "hide_moves": False,
+    "follow_links": False,          # symbolic links that are uploaded, compared or merged into (never those inside folders)
     "verify_folders": True,         # after copying a folder, check that every file is there
     "verify_transfers": False,      # compare MD5 checksums after copying (Synology only)
     "checksum_speed": 0.0,          # measured: bytes per second the server reads for MD5
     "compare_names": True,          # Compare & Verify: what counts, or is shown
-    "compare_folder_names": True,
+    "compare_folder_names": False,
     "compare_sizes": True,
     "compare_contents": True,
-    "compare_dates": True,
+    "compare_dates": False,
     "drag_out_downloads": True,     # dropping items outside the window downloads them
     "vpn_enabled": False,
     "vpn_mode": "always",           # "always" | "when_needed"

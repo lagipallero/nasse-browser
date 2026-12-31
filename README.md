@@ -17,12 +17,15 @@ Built on [rclone](https://rclone.org).
 - **Verify transfers:** compare each copied file's MD5 checksum with the original (needs a Synology NAS).
   Turn it on in **Settings → Compare & Verify**.
 - **Compare & verify** a file or folder on the server with one on your computer: names, sizes, dates and contents. Comparing
-  contents needs a Synology NAS. You can then copy single files either way, update a whole side, or sync both.
+  contents needs a Synology NAS, and can be slow with large files. You can then copy single files either way, update a
+  whole side, or sync both.
 - **Merge folders:** when you copy a folder to a place that already has it, on the server or on your computer, you can add only
   the missing files. The app then checks that every file is there.
 - **Names with ä, ö, é…:** these can be stored in two ways that look the same, and most servers take them for different
   names. Files are always copied into the folder that's there already, however its name is stored, and new names on the
   server are written the standard way.
+- **Symbolic links** on your computer are skipped. **Follow symbolic links** (Settings → Transfers, experimental) follows one
+  that you upload or compare yourself, or merge a download into. Links inside folders are always skipped.
 - **Folder sizes:** right-click a folder to see its total size. The app keeps it on your computer and updates it after your
   transfers.
 - **Read-only mode** protects the files on the server: you can only add new ones, after confirming.

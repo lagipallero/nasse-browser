@@ -14,6 +14,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QLocale, QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QFileDialog
 
 APP_NAME = "nasse-browser"
 
@@ -343,6 +344,11 @@ def write_private(path: Path, data: bytes) -> None:
         temp.unlink(missing_ok=True)
         raise
 
+
+
+def link_options(settings) -> QFileDialog.Options:
+    """For choosing files: by itself, the dialog follows symbolic links."""
+    return QFileDialog.Options() if settings.get("follow_links") else QFileDialog.DontResolveSymlinks
 
 
 def unique_path(directory: Path, name: str) -> Path:

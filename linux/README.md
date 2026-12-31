@@ -66,6 +66,8 @@ The features match the Mac version:
 - **Names with ä, ö, é…:** these can be stored in two ways that look the same, and most servers take them for different
   names. Files are always copied into the folder that's there already, however its name is stored, and new names on the
   server are written the standard way.
+- **Symbolic links** on your computer are skipped. **Follow symbolic links** (Settings → Transfers, experimental) follows one
+  that you upload or compare yourself, or merge a download into. Links inside folders are always skipped.
 - **Verify:** after copying a folder, the app checks that every file is there. With a Synology NAS it can also compare MD5
   checksums after each transfer (Settings → Compare & Verify; off by default).
 - **Compare & Verify…** (right-click): compares a file or folder with one on this computer, and copies what's missing or different,

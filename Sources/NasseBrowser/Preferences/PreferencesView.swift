@@ -217,6 +217,22 @@ private struct PrefSection<Content: View>: View {
     }
 }
 
+/// An explanation right under a checkbox, for just that one.
+private struct PrefNote: View {
+    let text: String
+    var isWarning = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            if isWarning { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+            Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+        .padding(.leading, 20)
+        .padding(.top, -6)
+    }
+}
+
 /// Lays a tab out at a fixed width and its natural height.
 private struct PrefPage<Content: View>: View {
     @ViewBuilder var content: Content
@@ -761,6 +777,7 @@ struct TransferPreferences: View {
     @AppStorage(PrefKey.transfers) private var concurrent = 4
     @AppStorage(PrefKey.autoShowTransfers) private var autoShow = true
     @AppStorage(PrefKey.hideMoves) private var hideMoves = false
+    @AppStorage(PrefKey.followLinks) private var followLinks = false
 
     var body: some View {
         PrefPage {
@@ -784,6 +801,11 @@ struct TransferPreferences: View {
                 Toggle("Show the Transfers window when a transfer starts", isOn: $autoShow)
                 Toggle("Hide move and rename operations", isOn: $hideMoves)
             }
+            PrefSection(title: "Symbolic links",
+                        footer: "When this is off, links on this Mac aren’t uploaded or compared, and downloads aren’t merged into a folder that is a link. Links inside folders are never followed, also when this is on. Links on the server are up to the server.") {
+                Toggle("Follow symbolic links", isOn: $followLinks)
+                PrefNote(text: "This is an experimental feature. After using it, check that the right files were copied.", isWarning: true)
+            }
         }
     }
 
@@ -804,10 +826,10 @@ struct TransferPreferences: View {
 
 struct ComparePreferences: View {
     @AppStorage(PrefKey.compareNames) private var names = true
-    @AppStorage(PrefKey.compareFolderNames) private var folderNames = true
+    @AppStorage(PrefKey.compareFolderNames) private var folderNames = false
     @AppStorage(PrefKey.compareSizes) private var sizes = true
     @AppStorage(PrefKey.compareContents) private var contents = true
-    @AppStorage(PrefKey.compareDates) private var dates = true
+    @AppStorage(PrefKey.compareDates) private var dates = false
     @AppStorage(PrefKey.verifyFolders) private var verifyFolders = true
     @AppStorage(PrefKey.verifyTransfers) private var verify = false
     @AppStorage(PrefKey.driveEnabled) private var driveEnabled = true
@@ -822,13 +844,15 @@ struct ComparePreferences: View {
     var body: some View {
         PrefPage {
             PrefSection(title: "Compare & Verify window",
-                        footer: "The names are those of the file or folder you compare. What’s inside a folder is always matched by name. Different modified dates are shown, but don’t count as a difference: most servers set them when a file is uploaded.") {
+                        footer: "The names are those of the file or folder you compare. What’s inside a folder is always matched by name.") {
                 Text("Compare:")
                 Toggle("File name", isOn: $names)
                 Toggle("Folder name", isOn: $folderNames)
                 Toggle("Size", isOn: $sizes)
                 Toggle("Contents (MD5)", isOn: $contents)
+                PrefNote(text: "This can be slow with large files. For example, 100 GB of video took about 15 minutes on an M1 Max.")
                 Toggle("Modified date", isOn: $dates)
+                PrefNote(text: "You can’t rely on this with most servers: they set the date when a file is uploaded. Different dates are shown, but don’t count as a difference.")
             }
             PrefSection(title: "After transfers", footer: md5Footer + "\n\nAfter merging folders, the app always checks that every file is there. Moving or renaming on the server isn’t verified, and neither are previews and streams.") {
                 Toggle("Check that all files were copied after copying a folder", isOn: $verifyFolders)

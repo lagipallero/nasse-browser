@@ -93,6 +93,7 @@ enum PrefKey {
     static let hiddenFolders = "hiddenFolders"      // paths of folders hidden with the context menu
     static let showHidden = "showHiddenItems"      // View menu: show everything that is hidden
     static let hideMoves = "hideMoveOperations"
+    static let followLinks = "followSymbolicLinks"  // on this Mac: what is uploaded, compared or merged into (never links inside folders)
     static let verifyFolders = "verifyFolders"     // after copying a folder, check that every file is there
     static let checksumSpeed = "checksumSpeed"     // measured: bytes per second the server reads for MD5
     static let verifyTransfers = "verifyUploads"   // compare MD5 checksums after copying (Synology only); once only uploads
@@ -134,13 +135,14 @@ enum PrefKey {
             hidePatterns: NameFilter.defaultPatterns,
             showHidden: false,
             hideMoves: false,
+            followLinks: false,
             verifyFolders: true,
             verifyTransfers: false,
             compareNames: true,
-            compareFolderNames: true,
+            compareFolderNames: false,
             compareSizes: true,
             compareContents: true,
-            compareDates: true,
+            compareDates: false,
             searchEnabled: true,
             readOnly: false,
             openWith: "",

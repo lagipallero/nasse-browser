@@ -168,16 +168,27 @@ struct CompareView: View {
         panel.canChooseDirectories = comparison.isDir
         panel.prompt = "Compare"
         panel.message = "Choose the \(what) to compare with “\(comparison.name)” on the server."
-        if panel.runModal() == .OK { comparison.use(panel.urls) }
+        panel.resolvesAliases = LocalFiles.followsLinks
+        if panel.runModal() == .OK { comparison.use(LocalFiles.chosen(panel)) }
     }
 
     // MARK: Result
+
+    /// What it will compare, as chosen in the settings.
+    private var methods: String {
+        let m = Comparison.Methods.current(isDir: comparison.isDir)
+        // (Files in folders are always matched by name.)
+        let all = [(m.names || comparison.isDir, "names"), (m.sizes, "sizes"), (m.contents, "contents (MD5)"), (m.dates, "modified dates")]
+            .filter(\.0).map(\.1)
+        guard let last = all.last else { return "" }
+        return "Compares " + (all.count > 1 ? all.dropLast().joined(separator: ", ") + " and " : "") + last + ".\n"
+    }
 
     @ViewBuilder private var content: some View {
         switch comparison.state {
         case .waiting:
             if comparison.local == nil {
-                Text("Compares names, sizes, contents (MD5) and modified dates.\nNothing is copied until you choose to.")
+                Text("\(methods)Nothing is copied until you choose to.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).padding()
             } else {
                 VStack(spacing: 10) {

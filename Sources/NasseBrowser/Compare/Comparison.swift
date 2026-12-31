@@ -146,6 +146,10 @@ final class Comparison: ObservableObject {
             problem = "Drag only one \(what) here."
             return false
         }
+        if !LocalFiles.followsLinks, let link = urls.first, LocalFiles.isLink(link) {
+            problem = "“\(link.lastPathComponent)” is a symbolic link. Following them is turned off in Settings → Transfers."
+            return false
+        }
         var dir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) else {
             problem = "“\(url.lastPathComponent)” can’t be found."

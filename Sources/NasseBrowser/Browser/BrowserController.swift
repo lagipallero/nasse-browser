@@ -929,11 +929,12 @@ final class BrowserController: NSObject, ObservableObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
+        panel.resolvesAliases = LocalFiles.followsLinks
         panel.prompt = "Upload"
         panel.message = "Choose files or folders to upload to \(RemotePath.display(folder.path))"
         let handler: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard resp == .OK else { return }
-            self?.upload(panel.urls, to: folder.path)
+            self?.upload(LocalFiles.chosen(panel), to: folder.path)
         }
         if let w = outlineView.window { panel.beginSheetModal(for: w, completionHandler: handler) } else { handler(panel.runModal()) }
     }
@@ -959,6 +960,7 @@ final class BrowserController: NSObject, ObservableObject {
         func existing(_ item: RemoteItem) -> URL? {
             var dir: ObjCBool = false
             let url = folder.appendingPathComponent(item.name)
+            if !LocalFiles.followsLinks && LocalFiles.isLink(url) { return nil }
             return item.isDir && FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue ? url : nil
         }
         Task {
@@ -1021,23 +1023,39 @@ final class BrowserController: NSObject, ObservableObject {
     /// In read-only mode it asks before any upload, and only adds: existing items are never replaced.
     func upload(_ urls: [URL], to dirPath: String) {
         guard !urls.isEmpty else { return }
+        /// Uploads only `rest`, if the user agrees.
+        func leaveOut(_ left: [URL], _ rest: [URL], _ title: String, _ text: String) {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = text + "\n\n"
+                + left.prefix(6).map { "• " + ($0.path as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n")
+                + (left.count > 6 ? "\n• … and \(left.count - 6) more" : "")
+            if !rest.isEmpty {
+                alert.addButton(withTitle: "Upload the Others")
+                alert.addButton(withTitle: "Cancel")
+            }
+            Task { if await present(alert) == .alertFirstButtonReturn { upload(rest, to: dirPath) } }
+        }
+        if !LocalFiles.followsLinks {
+            let links = urls.filter(LocalFiles.isLink)
+            guard links.isEmpty else {
+                leaveOut(links, urls.filter { !links.contains($0) }, "Symbolic links aren’t uploaded",
+                         "Following them is turned off in Settings → Transfers. These won’t be uploaded:")
+                return
+            }
+        }
         // From different folders on this Mac: one would replace the other.
         var names: Set<String> = []
         let first = urls.filter { names.insert($0.lastPathComponent).inserted }
         guard first.count == urls.count else {
-            let left = urls.filter { !first.contains($0) }
-            let alert = NSAlert()
-            alert.messageText = "Some items have the same name"
-            alert.informativeText = "Only the first one of each name will be uploaded. These won’t:\n\n"
-                + left.prefix(6).map { "• " + ($0.path as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n")
-                + (left.count > 6 ? "\n• … and \(left.count - 6) more" : "")
-            alert.addButton(withTitle: "Upload the Others")
-            alert.addButton(withTitle: "Cancel")
-            Task { if await present(alert) == .alertFirstButtonReturn { upload(first, to: dirPath) } }
+            leaveOut(urls.filter { !first.contains($0) }, first, "Some items have the same name",
+                     "Only the first one of each name will be uploaded. These won’t:")
             return
         }
         Task {
-            func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
+            /// What a link points to. (rclone doesn't follow links to files.)
+            func followed(_ url: URL) -> URL { LocalFiles.isLink(url) ? url.resolvingSymlinksInPath() : url }
+            func isFolder(_ url: URL) -> Bool { (try? followed(url).resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
             let allowed: [Data: UploadPlace]
             if readOnly {
                 guard let new = await confirmReadOnlyUpload(urls.map(\.lastPathComponent), to: dirPath) else { return }
@@ -1048,24 +1066,24 @@ final class BrowserController: NSObject, ObservableObject {
             }
             for url in urls {
                 guard let place = allowed[Spelling.id(url.lastPathComponent)] else { continue }
-                let isDir = isFolder(url)
+                let isDir = isFolder(url), source = followed(url)
                 let dest = RemotePath.join(dirPath, place.name)
                 let method: String
                 var params: [String: Any]
                 if isDir {
                     method = "sync/copy"
-                    params = ["srcFs": url.path, "dstFs": RemotePath.fs(dest), "createEmptySrcDirs": true,
+                    params = ["srcFs": source.path, "dstFs": RemotePath.fs(dest), "createEmptySrcDirs": true,
                               "_filter": ["ExcludeRule": [".DS_Store", "._*"]]]
                     if place.merge { params["_config"] = ["IgnoreExisting": true] }
                 } else {
                     method = "operations/copyfile"
-                    params = ["srcFs": url.deletingLastPathComponent().path, "srcRemote": url.lastPathComponent,
+                    params = ["srcFs": source.deletingLastPathComponent().path, "srcRemote": source.lastPathComponent,
                               "dstFs": RemotePath.rootFs, "dstRemote": dest]
                 }
                 TransferManager.shared.startJob(kind: .upload, name: url.lastPathComponent, isFolder: isDir,
                                              source: (url.path as NSString).abbreviatingWithTildeInPath,
                                              destination: RemotePath.display(dirPath),
-                                             method: method, params: params, copies: .init(original: .mac(url), copy: .server(dest))) { [weak self] _, _ in
+                                             method: method, params: params, copies: .init(original: .mac(source), copy: .server(dest))) { [weak self] _, _ in
                     self?.refresh(path: dirPath)
                     self?.refresh(path: dest)
                 }

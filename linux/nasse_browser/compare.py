@@ -376,6 +376,9 @@ class Comparison(QObject):
         path = os.path.realpath(paths[0]) if len(paths) == 1 else ""
         if not path:
             self.problem = f"Drag only one {what} here."
+        elif os.path.islink(paths[0].rstrip("/")) and not self.settings.get("follow_links"):
+            self.problem = (f"“{os.path.basename(paths[0].rstrip('/'))}” is a symbolic link. Following them is turned off in "
+                            "Settings → Transfers.")
         elif not os.path.exists(path):
             self.problem = f"“{os.path.basename(path)}” can’t be found."
         elif os.path.isdir(path) != self.is_dir:
