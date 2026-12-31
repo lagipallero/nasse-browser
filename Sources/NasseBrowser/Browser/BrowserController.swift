@@ -167,8 +167,9 @@ final class BrowserController: NSObject, ObservableObject {
             guard token == item.loadToken else { return false }
             let entries = r["list"] as? [[String: Any]] ?? []
 
-            var existing: [String: RemoteItem] = [:]
-            for c in item.children ?? [] { existing[c.name] = c }
+            // (By the bytes: "ä" can be stored in two ways, and those are two items.)
+            var existing: [Data: RemoteItem] = [:]
+            for c in item.children ?? [] { existing[Spelling.id(c.name)] = c }
 
             var kids: [RemoteItem] = []
             kids.reserveCapacity(entries.count)
@@ -177,7 +178,7 @@ final class BrowserController: NSObject, ObservableObject {
                 let isDir = (e["IsDir"] as? Bool) ?? false
                 let size = isDir ? -1 : JSON.int64(e["Size"])
                 let mod = Fmt.parseDate(e["ModTime"] as? String)
-                if let old = existing[name], old.isDir == isDir {
+                if let old = existing[Spelling.id(name)], old.isDir == isDir {
                     old.size = size
                     old.modTime = mod
                     old.path = RemotePath.join(item.path, name)
@@ -212,29 +213,34 @@ final class BrowserController: NSObject, ObservableObject {
         }
     }
 
-    /// Re-lists a folder if it is currently part of the loaded tree.
-    func refresh(path: String) {
-        guard let item = findItem(path), item.isDir, item.children != nil else { return }
-        Task { await load(item) }
+    /// Re-lists a folder if it is currently part of the loaded tree. `subfolders`: also those in it, e.g.
+    /// after merging into it.
+    func refresh(path: String, subfolders: Bool = false) {
+        guard let item = findItem(path), item.isDir, item.children != nil || item.isExpanded else { return }
+        if subfolders { refreshTree(item) } else { Task { await load(item) } }
     }
 
     /// Reloads the root and every expanded folder; collapsed folders reload when next opened.
     func refreshAll() {
         guard app.isConnected else { return }
-        var toLoad: [RemoteItem] = [root]
+        refreshTree(root)
+    }
+
+    /// Re-lists a folder and the open ones in it. The closed ones are listed again when they're opened.
+    private func refreshTree(_ top: RemoteItem) {
+        var toLoad: [RemoteItem] = []
         var stale: [RemoteItem] = []
-        func walk(_ item: RemoteItem) {
-            for c in item.children ?? [] where c.isDir && c.children != nil {
-                if c.isExpanded {
-                    toLoad.append(c)
-                    walk(c)
-                } else {
-                    stale.append(c)
-                }
+        func add(_ item: RemoteItem) {
+            if item.isRoot || item.isExpanded {
+                toLoad.append(item)
+                for c in item.children ?? [] where c.isDir && (c.children != nil || c.isExpanded) { add(c) }
+            } else {
+                stale.append(item)
             }
         }
-        walk(root)
+        add(top)
         for c in stale {
+            c.loadToken += 1        // (a listing that isn't done yet is too old)
             c.children = nil
             c.shown = nil
             outlineView.reloadItem(c, reloadChildren: true)
@@ -252,7 +258,8 @@ final class BrowserController: NSObject, ObservableObject {
         if path.isEmpty { return root }
         var cur = root
         for comp in path.split(separator: "/") {
-            guard let next = cur.children?.first(where: { $0.name == comp }) else { return nil }
+            let alike = cur.children?.filter { $0.name == comp } ?? []
+            guard let next = alike.first(where: { Spelling.same($0.name, String(comp)) }) ?? alike.first else { return nil }
             cur = next
         }
         return cur
@@ -1085,7 +1092,7 @@ final class BrowserController: NSObject, ObservableObject {
                                              destination: RemotePath.display(dirPath),
                                              method: method, params: params, copies: .init(original: .mac(source), copy: .server(dest))) { [weak self] _, _ in
                     self?.refresh(path: dirPath)
-                    self?.refresh(path: dest)
+                    self?.refresh(path: dest, subfolders: true)
                 }
             }
         }
@@ -1127,6 +1134,7 @@ final class BrowserController: NSObject, ObservableObject {
             }
             self?.refresh(path: srcDir)
             if dstDir != srcDir { self?.refresh(path: dstDir) }
+            if isDir { self?.refresh(path: dest, subfolders: true) }
         }
     }
 

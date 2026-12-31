@@ -793,28 +793,36 @@ class BrowserWindow(QMainWindow):
 
     # ================================================================ loading, refresh, expand
 
-    def refresh(self, path: str) -> None:
+    def refresh(self, path: str, subfolders: bool = False) -> None:
+        """`subfolders`: also those in it, e.g. after merging into it."""
         node = self.model.find(path)
-        if node is not None and node.is_dir and node.children is not None:
-            self.model.load(node)
+        if node is None or not node.is_dir or (node.children is None and not node.loading):
+            return
+        if subfolders:
+            self._refresh_tree(node)
+        else:
+            self.model.load(node, changed=True)
 
     def refresh_all(self) -> None:
         if not self.conn.is_connected:
             return
-        self.model.load(self.model.root)
         self.sharing.refresh_shared()
+        self._refresh_tree(self.model.root)
+
+    def _refresh_tree(self, top: Node) -> None:
+        """Lists a folder and the open ones in it again. The closed ones reload when they're next opened."""
         expanded = set(self._expanded_paths())
 
         def walk(node: Node):
+            if not node.is_root and node.path not in expanded and not node.loading:
+                self.model.forget_children(node)
+                return
+            self.model.load(node, changed=True)
             for c in node.children or []:
-                if c.is_dir and c.children is not None:
-                    if c.path in expanded:
-                        self.model.load(c)
-                        walk(c)
-                    else:
-                        self.model.forget_children(c)   # reloads when next opened
+                if c.is_dir and (c.children is not None or c.loading):
+                    walk(c)
 
-        walk(self.model.root)
+        walk(top)
 
     def collapse_tree(self, node: Node | None) -> None:
         self._expand_generation += 1   # stops an expansion in progress
@@ -1182,7 +1190,7 @@ class BrowserWindow(QMainWindow):
 
                 def refresh(_ok, dest=dest):
                     self.refresh(dir_path)
-                    self.refresh(dest)
+                    self.refresh(dest, subfolders=True)
 
                 if p.is_dir():
                     method = "sync/copy"
@@ -1240,6 +1248,8 @@ class BrowserWindow(QMainWindow):
             self.refresh(src_dir)
             if dst_dir != src_dir:
                 self.refresh(dst_dir)
+            if is_dir:
+                self.refresh(dest, subfolders=True)
 
         self.tm.start_job(COPY if copy else MOVE, rname(path), is_dir, rdisplay(path), rdisplay(dest),
                           method, params, on_finish=refresh,

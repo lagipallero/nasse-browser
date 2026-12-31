@@ -18,7 +18,7 @@ NAME, DATE, SIZE, KIND = range(4)
 
 
 class Node:
-    __slots__ = ("name", "path", "is_dir", "size", "mtime", "parent", "children", "row", "loading", "waiters")
+    __slots__ = ("name", "path", "is_dir", "size", "mtime", "parent", "children", "row", "loading", "load_again", "waiters")
 
     def __init__(self, name: str, path: str, is_dir: bool, size: int = -1,
                  mtime: datetime | None = None, parent: "Node | None" = None) -> None:
@@ -27,6 +27,7 @@ class Node:
         self.children: list[Node] | None = None   # None = not loaded yet
         self.row = 0
         self.loading = False
+        self.load_again = False                   # it changed while it was loading
         self.waiters: list = []                   # callbacks for when the current load finishes
 
     @property
@@ -231,18 +232,20 @@ class RemoteModel(QAbstractItemModel):
 
     # ---------------------------------------------------------------- loading
 
-    def load(self, node: Node, callback=None) -> None:
+    def load(self, node: Node, callback=None, changed: bool = False) -> None:
         """Lists `node` on the server and merges the result in (keeps expansion and selection).
-        `callback(ok)` runs when done."""
+        `callback(ok)` runs when done. `changed`: it's not the same any more as when a listing began that isn't
+        done yet."""
         if callback:
             node.waiters.append(callback)
         if node.loading:
+            node.load_again = node.load_again or changed
             return
         client = self.conn.client
         if client is None or not self.conn.is_connected:
             self._finish_load(node, False)
             return
-        node.loading = True
+        node.loading, node.load_again = True, False
         self._set_loading(+1)
         path = node.path
 
@@ -259,6 +262,8 @@ class RemoteModel(QAbstractItemModel):
                 return
             self._merge(node, entries)
             self._finish_load(node, True)
+            if node.load_again:
+                self.load(node)
 
         def failed(e):
             node.loading = False
