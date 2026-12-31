@@ -180,22 +180,53 @@ class SettingsDialog(QDialog):
         run_async(self.conn.passwords.read, self._password_loaded)
         self._preview()
 
+    def _load_vpn_passwords(self) -> None:
+        # The saved ones. Until they're loaded (None), an empty field doesn't mean that there's no password.
+        self._vpn_fields = {"vpn-password": self.vpn_pass, "vpn-key-password": self.vpn_keypass}
+        self._saved_vpn_passwords: dict[str, str | None] = dict.fromkeys(self._vpn_fields)
+        for field in self._vpn_fields.values():
+            field.setModified(False)
+
+        def loaded(passwords: dict[str, str]) -> None:
+            for name, pw in passwords.items():
+                if self._saved_vpn_passwords[name] is None:
+                    self._saved_vpn_passwords[name] = pw
+                    if not self._vpn_fields[name].isModified():
+                        self._vpn_fields[name].setText(pw)
+
+        run_async(lambda: {name: self.conn.passwords.read_secret(name) for name in self._vpn_fields}, loaded)
+
+    def _save_vpn_passwords(self, wait: bool = False) -> None:
+        """Those that were changed. `wait`: returns when they're saved."""
+        changed = {}
+        for name, field in self._vpn_fields.items():
+            saved = self._saved_vpn_passwords[name]
+            if field.isModified() if saved is None else field.text() != saved:
+                changed[name] = self._saved_vpn_passwords[name] = field.text()
+
+        def save() -> None:
+            for name, pw in changed.items():
+                self.conn.passwords.save_secret(name, pw)
+
+        if wait:
+            save()
+        elif changed:
+            run_async(save)
+
     def _password_loaded(self, pw: str) -> None:
         self._saved_password = pw
-        if not self.password.text():
+        if not self.password.isModified():
             self.password.setText(pw)
         self.password.setPlaceholderText("")
 
     def _server_changed(self) -> bool:
         if self._draft() != self.settings.server().normalized():
             return True
-        return self._saved_password is not None and self.password.text() != self._saved_password
+        return self.password.isModified() if self._saved_password is None else self.password.text() != self._saved_password
 
     def _revert(self) -> None:
         self._load_server()
-        run_async(lambda: (self.conn.passwords.read_secret("vpn-password"),
-                           self.conn.passwords.read_secret("vpn-key-password")),
-                  lambda pw: (self.vpn_pass.setText(pw[0]), self.vpn_keypass.setText(pw[1])))
+        self._load_vpn_passwords()
         self.vpn_user.setText(self.settings.get("vpn_username"))
         self._load_sharing()
 
@@ -212,12 +243,11 @@ class SettingsDialog(QDialog):
     def _save(self) -> None:
         """Saves everything. Only a change to the server settings reconnects (the app does that by itself)."""
         self.settings.set("vpn_username", self.vpn_user.text().strip())
-        secrets = (self.vpn_pass.text(), self.vpn_keypass.text())
-        run_async(lambda: (self.conn.passwords.save_secret("vpn-password", secrets[0]),
-                           self.conn.passwords.save_secret("vpn-key-password", secrets[1])))
+        self._save_vpn_passwords()
         self._save_sharing()
         if self._server_changed() or self.settings.get("login_missing"):
-            self.conn.save_and_connect(self._draft(), self.password.text())
+            loading = self._saved_password is None and not self.password.isModified()
+            self.conn.save_and_connect(self._draft(), None if loading else self.password.text())
             self.saved_and_connecting.emit()
         self.close()
 
@@ -317,13 +347,9 @@ class SettingsDialog(QDialog):
         g.addRow("Key password", self.vpn_keypass)
         g.addRow("", _note("Kept in your keyring. openvpn asks for these while connecting; they're never written to a file."))
         self.vpn_user.editingFinished.connect(lambda: st.set("vpn_username", self.vpn_user.text().strip()))
-        self.vpn_pass.editingFinished.connect(lambda: run_async(
-            lambda v=self.vpn_pass.text(): self.conn.passwords.save_secret("vpn-password", v)))
-        self.vpn_keypass.editingFinished.connect(lambda: run_async(
-            lambda v=self.vpn_keypass.text(): self.conn.passwords.save_secret("vpn-key-password", v)))
-        run_async(lambda: (self.conn.passwords.read_secret("vpn-password"),
-                           self.conn.passwords.read_secret("vpn-key-password")),
-                  lambda pw: (self.vpn_pass.setText(pw[0]), self.vpn_keypass.setText(pw[1])))
+        self.vpn_pass.editingFinished.connect(self._save_vpn_passwords)
+        self.vpn_keypass.editingFinished.connect(self._save_vpn_passwords)
+        self._load_vpn_passwords()
 
         helper = QGroupBox("VPN helper")
         h = QVBoxLayout(helper)
@@ -478,8 +504,7 @@ class SettingsDialog(QDialog):
         is turned off."""
         vpn, server = self.conn.vpn, self.conn.server
         self.settings.set("vpn_username", self.vpn_user.text().strip())
-        self.conn.passwords.save_secret("vpn-password", self.vpn_pass.text())
-        self.conn.passwords.save_secret("vpn-key-password", self.vpn_keypass.text())
+        self._save_vpn_passwords(wait=True)
         host = server.host
         port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
         was_up = vpn.is_up
@@ -696,7 +721,8 @@ class SettingsDialog(QDialog):
             field.setText(self.settings.get(key))
 
         def loaded(pw: str):
-            self._saved_dsm_pass = pw
+            if self._saved_dsm_pass is None:
+                self._saved_dsm_pass = pw
             if not self.dsm_pass.isModified():
                 self.dsm_pass.setText(pw)
 
@@ -709,7 +735,7 @@ class SettingsDialog(QDialog):
         for key, field in self.dsm_addresses.items():
             self.settings.set(key, field.text().strip())
         password = self.dsm_pass.text()
-        if self._saved_dsm_pass is not None and password != self._saved_dsm_pass:
+        if self.dsm_pass.isModified() if self._saved_dsm_pass is None else password != self._saved_dsm_pass:
             self._saved_dsm_pass = password
             run_async(lambda: self.conn.passwords.save_secret("dsm-password", password),
                       lambda _: (self.sharing.reset(), self.sharing.refresh()))

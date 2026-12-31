@@ -50,6 +50,7 @@ class SynologySharing(QObject):
         self._md5_problem = ""      # why this session can't calculate checksums
         self._link_changes = 0      # counts links made and removed here, so an older list doesn't undo them
         self._shared_busy = self._shared_again = False
+        self._shared_session = 0    # counts the resets, so an answer from before one isn't used
         self._last_shared = float("-inf")
         self._shared_retry = 30
         self._check_delay = 30
@@ -198,6 +199,7 @@ class SynologySharing(QObject):
         self._check_timer.stop()
         self._shared_timer.stop()
         self._shared_busy = self._shared_again = False
+        self._shared_session += 1
         self._last_shared, self._shared_retry = float("-inf"), 30
         self.login_refused = self.is_logged_in = self.not_answering = self.has_drive = False
         self._md5_problem = self.problem = self.two_factor = ""
@@ -396,11 +398,11 @@ class SynologySharing(QObject):
 
     def _load_shared(self) -> None:
         self._shared_busy, self._shared_again = True, False
-        config, changes = self._config, self._link_changes
+        session, changes = self._shared_session, self._link_changes
 
         def finished() -> bool:
             """False if this is about another session by now."""
-            if config is not self._config:
+            if session != self._shared_session:
                 return False
             self._shared_busy, self._last_shared = False, time.monotonic()
             return True

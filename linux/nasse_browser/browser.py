@@ -14,8 +14,9 @@ from PySide6.QtWidgets import (QGraphicsOpacityEffect, QAbstractItemView, QCheck
                                QWidget)
 
 from . import applog
-from .checks import SERVER, Copies, Place, existing_local, filter_rule, local_copies, symbolic_links
+from .checks import SERVER, Copies, Place, existing_local, local_copies, symbolic_links
 from .connection import CONNECTED, CONNECTING, DISCONNECTED, FAILED, NOT_CONFIGURED, Connection
+from .copyplan import ignores_case, link_rules
 from .foldersizes import FolderSizes
 from .icons import kind, link_mark, theme_icon
 from .model import DATE, KIND, MIME_REMOTE, NAME, SIZE, FilterProxy, Node, RemoteModel
@@ -310,6 +311,7 @@ class BrowserWindow(QMainWindow):
         t.delete_requested.connect(self.delete_selection)
         t.escape.connect(self.end_quick_search)
         t.dragged_out.connect(self._dragged_out)
+        t.expanded.connect(lambda _: self.sharing.refresh_shared())
         t.selectionModel().selectionChanged.connect(lambda *_: self._update_status())
         t.selectionModel().currentChanged.connect(lambda *_: self.preview.selection_changed(self._preview_file(), t))
         self.model.rename_requested.connect(self.rename)
@@ -395,9 +397,9 @@ class BrowserWindow(QMainWindow):
                                      theme_icon("network-connect", QStyle.SP_ComputerIcon))
         self.a_reconnect.setToolTip("Reconnect to the server (Ctrl+Shift+R)")
         self.a_expand = self._act("Expand Selected Folder and Subfolders",
-                                  lambda: self.expand_tree(self.selected()[0]))
+                                  lambda: [self.expand_tree(n) for n in self.selected()[:1]])
         self.a_collapse = self._act("Collapse Selected Folder and Subfolders",
-                                    lambda: self.collapse_tree(self.selected()[0]))
+                                    lambda: [self.collapse_tree(n) for n in self.selected()[:1]])
         self.a_expand_all = self._act("Expand All Folders", lambda: self.expand_tree(None), "Ctrl+Alt+Right")
         self.a_collapse_all = self._act("Collapse All Folders", lambda: self.collapse_tree(None), "Ctrl+Alt+Left")
         self.a_show_hidden = self._toggle("Show Hidden Items", "show_hidden", "Ctrl+Shift+.")
@@ -1122,13 +1124,16 @@ class BrowserWindow(QMainWindow):
             choices.update((x.path, choice) for x in rest)
             if len(rest) > 1:
                 break
+        used = set()
         for n in nodes:
-            choice = choices.get(n.path, "both")
-            if choice != "both":
-                self._start_download(n, existing(n), choice)
+            choice, there = choices.get(n.path, "both"), existing(n)
+            # (Of two folders with the same name, only the first one goes into the one that's there.)
+            if choice != "both" and there and there not in used:
+                used.add(there)
+                self._start_download(n, there, choice)
             else:
                 # A leftover <name>.nassepart from an interrupted download is continued, not duplicated.
-                self._start_download(n, unique_path(folder, n.name))
+                self._start_download(n, unique_path(folder, n.name, lambda p, n=n: self.tm.is_taken(p, n.path)))
 
     def _start_download(self, n: Node, dest: Path, existing: str = "") -> None:
         """`existing`: "merge" or "replace", for a folder that's there already."""
@@ -1141,9 +1146,11 @@ class BrowserWindow(QMainWindow):
         if existing:
             params["_config"] = CONFIGS[existing]
             # rclone doesn't see what's behind symbolic links on this computer, and would write through them.
-            links = [filter_rule(name) for name in symbolic_links(str(dest))]
+            links = link_rules(symbolic_links(str(dest)))
             if links:
-                params["_filter"] = {"ExcludeRule": [r for link in links for r in (link, link + "/**")]}
+                params["_filter"] = {"ExcludeRule": links}
+        if ignores_case(str(dest)):
+            params.setdefault("_filter", {})["IgnoreCase"] = True       # see CopyPlan.runs()
         self.tm.start_job(DOWNLOAD, n.name, True, rdisplay(n.path), tilde(dest), "sync/copy", params, local_path=dest,
                           copies=copies)
 
@@ -1161,21 +1168,22 @@ class BrowserWindow(QMainWindow):
         if paths:
             self.upload(paths, target.path)
 
-    def upload(self, paths: list[str], dir_path: str) -> None:
-        def leave_out(left: list[Path], others: bool, title: str, text: str) -> bool:
-            """Whether the user wants to upload the others."""
-            box = QMessageBox(QMessageBox.Warning, title, text, parent=self)
-            box.setInformativeText("These won’t be uploaded:\n\n" + "\n".join(f"• {tilde(p)}" for p in left[:6])
-                                   + (f"\n• … and {len(left) - 6} more" if len(left) > 6 else ""))
-            upload = box.addButton("Upload the others", QMessageBox.AcceptRole) if others else None
-            box.addButton(QMessageBox.Cancel if others else QMessageBox.Ok)
-            box.exec()
-            return others and box.clickedButton() is upload
+    def _leave_out(self, left: list[str], others: bool, title: str, text: str, verb: str = "Upload",
+                   done: str = "uploaded") -> bool:
+        """Whether the user wants to go on with the others."""
+        box = QMessageBox(QMessageBox.Warning, title, text, parent=self)
+        box.setInformativeText(f"These won’t be {done}:\n\n" + "\n".join(f"• {p}" for p in left[:6])
+                               + (f"\n• … and {len(left) - 6} more" if len(left) > 6 else ""))
+        go_on = box.addButton(f"{verb} the others", QMessageBox.AcceptRole) if others else None
+        box.addButton(QMessageBox.Cancel if others else QMessageBox.Ok)
+        box.exec()
+        return others and box.clickedButton() is go_on
 
+    def upload(self, paths: list[str], dir_path: str) -> None:
         if not self.settings.get("follow_links"):
             links = [p for p in map(Path, paths) if p.is_symlink()]
             paths = [p for p in paths if not Path(p).is_symlink()]
-            if links and not leave_out(links, bool(paths), "Symbolic links", "Symbolic links aren’t uploaded, because following "
+            if links and not self._leave_out(list(map(tilde, links)), bool(paths), "Symbolic links", "Symbolic links aren’t uploaded, because following "
                                        "them is turned off in Settings → Transfers."):
                 return
         # Of items with the same name, from different folders, one would replace the other.
@@ -1184,7 +1192,7 @@ class BrowserWindow(QMainWindow):
         if not local:
             return
         left = [p for p in map(Path, paths) if p not in local]
-        if left and not leave_out(left, True, "Same names", "Some items have the same name. Only the first one of each name "
+        if left and not self._leave_out(list(map(tilde, left)), True, "Same names", "Some items have the same name. Only the first one of each name "
                                   "will be uploaded."):
             return
 
@@ -1228,6 +1236,16 @@ class BrowserWindow(QMainWindow):
         items = [(p, d) for p, d in items if rparent(p) != dir_path]
         if not items:
             return
+        # Of items with the same name, from different folders, one would replace the other.
+        first: dict[str, tuple[str, bool]] = {}
+        for item in items:
+            first.setdefault(rname(item[0]), item)
+        left = [rdisplay(i[0]) for i in items if first[rname(i[0])] != i]
+        verb, done = ("Copy", "copied") if copy else ("Move", "moved")
+        if left and not self._leave_out(left, True, "Same names", "Some items have the same name. Only the first one of each "
+                                        f"name will be {done}.", verb, done):
+            return
+        items = list(first.values())
 
         def go(allowed: dict[str, tuple[str, str]]):
             for path, is_dir in items:
@@ -1282,7 +1300,20 @@ class BrowserWindow(QMainWindow):
         if any(c is not node and nfc(c.name) == nfc(name) for c in (node.parent.children if node.parent else []) or []):
             QMessageBox.warning(self, "Name taken", f"The name “{name}” is already taken.")
             return
-        self._move_or_copy(node.path, node.is_dir, rjoin(rparent(node.path), nfc(name)), False)
+        client, folder = self.conn.client, rparent(node.path)
+        if client is None:
+            return
+
+        def listed(entries: list[dict]) -> None:
+            if any(e.get("Name") != node.name and nfc(e.get("Name") or "") == nfc(name) for e in entries):
+                QMessageBox.warning(self, "Name taken", f"The name “{name}” is already taken.")
+                self.refresh(folder)
+            else:
+                self._move_or_copy(node.path, node.is_dir, rjoin(folder, nfc(name)), False)
+
+        # Always ask the server: the list on screen may be out of date, and the other item would be overwritten.
+        run_async(lambda: client.call("operations/list", {"fs": rfs(), "remote": folder}).get("list") or [], listed,
+                  lambda e: self._error("Could not rename", e))
 
     def delete_selection(self) -> None:
         self.delete(self.top_level(self.selected()))

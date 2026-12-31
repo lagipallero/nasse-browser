@@ -152,11 +152,13 @@ class Connection(QObject):
 
     # ------------------------------------------------------------------ connect
 
-    def save_and_connect(self, server: ServerSettings, password: str) -> None:
+    def save_and_connect(self, server: ServerSettings, password: str | None) -> None:
+        """`password`: None leaves the saved one as it is."""
         self.server = server.normalized()
         self.settings.set_server(self.server)
         self.settings.set("login_missing", False)
-        run_async(lambda: self.passwords.save(password))
+        if password is not None:
+            run_async(lambda: self.passwords.save(password))
         self.connect_server(password=password)
 
     def pause(self, vpn_too: bool) -> None:
@@ -202,14 +204,26 @@ class Connection(QObject):
 
         self._step(f"Connecting to {server.display_name}…")
 
+        def check_wanted() -> None:
+            if attempt != self._attempt and self.state == DISCONNECTED:
+                raise RcError("Disconnected")
+
+        def dropped() -> None:
+            """Disconnected meanwhile: what this attempt has started since then is stopped too."""
+            if self.state == DISCONNECTED:
+                self.daemon.stop()
+                self.vpn.disconnect_vpn()
+
         def work():
             # The VPN comes first: the server may only be reachable through it.
             port = int(server.port) if server.port.isdigit() else (443 if server.scheme == "https" else 80)
             self.vpn.ensure_connected_blocking(server.host, port,
                                                on_step=lambda s: on_main(lambda: self._step(s)))
+            check_wanted()
             on_main(lambda: self._step(f"Connecting to {server.display_name}…"))
             if not self.daemon.running or self.daemon.insecure != server.allow_self_signed:
                 self.daemon.start(server.allow_self_signed)
+            check_wanted()
             client = self.daemon.client
             if client is None:
                 raise RcError("rclone is not running.")
@@ -252,6 +266,7 @@ class Connection(QObject):
 
         def done(result):
             if attempt != self._attempt:
+                dropped()
                 return
             latency, keychain_ms = result
             if keychain_ms > 300:
@@ -271,6 +286,7 @@ class Connection(QObject):
 
         def failed(e: Exception):
             if attempt != self._attempt:
+                dropped()
                 return
             msg = str(e)
             # The app always keeps trying by itself. Network trouble is retried every 10 s; anything

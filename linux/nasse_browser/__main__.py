@@ -4,6 +4,8 @@ Run with:  python3 -m nasse_browser
 """
 from __future__ import annotations
 
+import fcntl
+import os
 import shutil
 import signal
 import sys
@@ -176,7 +178,47 @@ class App:
             w.field.setFocus()
 
 
+def _only_one() -> bool:
+    """Whether no other nasse-browser is running. Two would delete each other's files and stop each other's rclone. The
+    lock ends with this process, also if it crashes."""
+    global _lock
+    try:
+        util.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        _lock = open(util.STATE_DIR / "running.lock", "a+")
+    except OSError:
+        return True
+    try:
+        fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError:             # a disk without locks
+        return True
+    _lock.truncate(0)
+    _lock.write(str(os.getpid()))
+    _lock.flush()
+    return True
+
+
+def _show_running() -> None:
+    """Asks the one that is running to show its window."""
+    try:
+        _lock.seek(0)
+        os.kill(int(_lock.read()), signal.SIGUSR1)
+    except (OSError, ValueError):
+        pass
+
+
+_lock = None
+
+
 def main() -> int:
+    window = []
+    # (Before the lock: without this, the signal would end the app.)
+    signal.signal(signal.SIGUSR1, lambda *_: window and window[0]())
+    if not _only_one():
+        print("nasse-browser is already running.")
+        _show_running()
+        return 0
     qapp = QApplication(sys.argv)
     qapp.setApplicationName("nasse-browser")
     qapp.setApplicationDisplayName("nasse-browser")
@@ -190,6 +232,7 @@ def main() -> int:
     shutil.rmtree(LISTS, ignore_errors=True)
 
     app = App(qapp)
+    window.append(app.show_browser)
     app.start()
 
     # Let Ctrl+C in a terminal quit cleanly (Python only sees signals between Qt events).

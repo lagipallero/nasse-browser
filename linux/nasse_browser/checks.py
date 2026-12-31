@@ -189,7 +189,8 @@ def list_differences(plan, params: dict, client: RcClient, stopped,
             continue
         # ("error" is a list of files, unless the whole run failed.)
         failed = out.get("error")
-        result = out.get("status") or (failed if isinstance(failed, str) else "")
+        status = out.get("status")          # (a number if the whole run failed)
+        result = status if isinstance(status, str) and status else failed if isinstance(failed, str) else ""
         # If a folder couldn't be listed, its files count as missing too. Then the result tells the error
         # instead of the number of differences.
         if failed or not result.endswith("differences found"):

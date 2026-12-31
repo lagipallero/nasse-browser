@@ -1018,11 +1018,15 @@ final class BrowserController: NSObject, ObservableObject {
                 }
                 choices[Spelling.id(item.path)] = choice
             }
+            // (Of two folders with the same name, only the first one goes into the one that's there.)
+            var used: Set<String> = []
             for item in items {
-                if let choice = choices[Spelling.id(item.path)], choice != .keepBoth, let dest = existing(item) {
+                if let choice = choices[Spelling.id(item.path)], choice != .keepBoth, let dest = existing(item),
+                   used.insert(dest.path.lowercased()).inserted {
                     startDownload(path: item.path, isDir: true, to: dest, existing: choice, completion: nil)
                 } else {
-                    startDownload(path: item.path, isDir: item.isDir, to: LocalFiles.uniqueURL(in: folder, name: item.name), completion: nil)
+                    let dest = LocalFiles.uniqueURL(in: folder, name: item.name) { TransferManager.shared.isTaken($0, by: item.path) }
+                    startDownload(path: item.path, isDir: item.isDir, to: dest, completion: nil)
                 }
             }
         }
@@ -1077,8 +1081,7 @@ final class BrowserController: NSObject, ObservableObject {
         if let existing {
             params["_config"] = [existing == .merge ? "IgnoreExisting" : "IgnoreTimes": true]
             // rclone doesn't see what's behind symbolic links on this Mac, and would write through them.
-            let links = CopyCheck.symbolicLinkNames(in: dest).flatMap(Spelling.variants).map(CopyCheck.filterRule)
-            if !links.isEmpty { params["_filter"] = ["ExcludeRule": links.flatMap { [$0, $0 + "/**"] }] }
+            params["_filter"] = LocalLinks.filter(for: dest)
         }
         TransferManager.shared.startJob(kind: .download, name: RemotePath.name(path), isFolder: true,
                                         source: RemotePath.display(path),
@@ -1162,9 +1165,25 @@ final class BrowserController: NSObject, ObservableObject {
 
     /// Moves or copies remote items into another remote folder (server-side when the server supports it).
     func transferRemote(_ items: [(path: String, isDir: Bool)], to dirPath: String, copy: Bool) {
-        let items = items.filter { RemotePath.parent($0.path) != dirPath }
+        var items = items.filter { RemotePath.parent($0.path) != dirPath }
         guard !items.isEmpty, changesAllowed() else { return }
         Task {
+            // From different folders: one would replace the other.
+            var names: Set<Data> = [], left: [String] = []
+            items = items.filter { item in
+                let isFirst = names.insert(Spelling.id(RemotePath.name(item.path))).inserted
+                if !isFirst { left.append(RemotePath.display(item.path)) }
+                return isFirst
+            }
+            if !left.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "Some items have the same name"
+                alert.informativeText = "Only the first one of each name will be \(copy ? "copied" : "moved"). These won’t:\n\n"
+                    + left.prefix(6).map { "• " + $0 }.joined(separator: "\n") + (left.count > 6 ? "\n• … and \(left.count - 6) more" : "")
+                alert.addButton(withTitle: copy ? "Copy the Others" : "Move the Others")
+                alert.addButton(withTitle: "Cancel")
+                guard await present(alert) == .alertFirstButtonReturn else { return }
+            }
             guard let allowed = await resolveConflicts(items.map { (RemotePath.name($0.path), $0.isDir) }, in: dirPath, canMerge: copy) else { return }
             for item in items {
                 guard let place = allowed[Spelling.id(RemotePath.name(item.path))] else { continue }
@@ -1205,8 +1224,21 @@ final class BrowserController: NSObject, ObservableObject {
             outlineView.reloadItem(item)        // put the old name back in the list
             return
         }
-        let dest = RemotePath.join(RemotePath.parent(item.path), Spelling.standard(newName))
-        moveOrCopy(path: item.path, isDir: item.isDir, to: dest, copy: false)
+        guard let client = app.client else { return }
+        let folder = RemotePath.parent(item.path)
+        Task {
+            do {
+                // Always ask the server: the list on screen may be out of date, and the other item would be overwritten.
+                let list = try await client.call("operations/list", ["fs": RemotePath.rootFs, "remote": folder])["list"] as? [[String: Any]] ?? []
+                guard !list.contains(where: { ($0["Name"] as? String).map { $0 == newName && !Spelling.same($0, item.name) } ?? false }) else {
+                    throw RcError(message: "Another item has that name now. Please choose a different one.")
+                }
+                moveOrCopy(path: item.path, isDir: item.isDir, to: RemotePath.join(folder, Spelling.standard(newName)), copy: false)
+            } catch {
+                showError("Could not rename “\(item.name)”", error)
+                refresh(path: folder)
+            }
+        }
     }
 
     private func delete(_ items: [RemoteItem]) {

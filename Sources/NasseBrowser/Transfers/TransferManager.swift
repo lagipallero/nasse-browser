@@ -184,6 +184,12 @@ final class Transfer: ObservableObject, Identifiable {
         return (params["_config"] as? [String: Any])?["IgnoreTimes"] as? Bool == true
     }
 
+    /// An upload that replaces what's there: not in read-only mode.
+    fileprivate var overwritesOnServer: Bool {
+        guard kind == .upload, case .job(_, let params) = engine else { return false }
+        return (params["_config"] as? [String: Any])?["IgnoreTimes"] as? Bool == true
+    }
+
     /// Replacing: when the files were modified that were there before. Resuming skips those that aren't
     /// the same ones any more. (Nil: not known yet.)
     fileprivate var before: [Data: String]?
@@ -385,6 +391,15 @@ final class TransferManager: ObservableObject {
                          localURL: dest, engine: .http(remotePath: remotePath))
         t.copies = .init(original: .server(remotePath), copy: .mac(dest))
         return add(t, quietly: quietly, onFinish: onFinish)
+    }
+
+    /// Whether another download uses this name: it's only there when it's complete. One that was stopped keeps its
+    /// name too, unless it's the same file: then the new one continues it.
+    func isTaken(_ dest: URL, by remotePath: String) -> Bool {
+        transfers.contains { t in
+            guard t.kind == .download, let url = t.localURL, url.path.compare(dest.path, options: .caseInsensitive) == .orderedSame else { return false }
+            return t.isActive || (t.canResume && !Spelling.same(t.source, RemotePath.display(remotePath)))
+        }
     }
 
     /// Downloads a file for a preview. The Transfers window lists it but doesn't open by itself:
@@ -600,6 +615,10 @@ final class TransferManager: ObservableObject {
                     p["_config"] = config
                     runs = plan.runs(p) + others
                 }
+                guard !runs.isEmpty else {
+                    finish(t, .failed("What’s left to copy is behind symbolic links on this Mac. They aren’t followed."))
+                    return
+                }
                 do {
                     let r = try await start(method, runs, client)
                     guard let id = (r["jobid"] as? NSNumber)?.intValue else {
@@ -687,18 +706,20 @@ final class TransferManager: ObservableObject {
         if !source.hasPrefix(root) {                        // upload
             items = await Task.detached { CopyCheck.items(in: source) }.value
             // (Files with a different name are found by rclone.)
-            guard items.contains(where: { $0.isDir && !Spelling.isPlain($0.path) }) else { return CopyPlan(standardNames: true) }
+            guard items.contains(where: { $0.isDir && !Spelling.isPlain($0.path) })
+                    || NameTree(items.map(\.path).filter { !Spelling.isPlain($0) }).hasLookalikes else { return CopyPlan(standardNames: true) }
         } else {
             // A move to a new place just renames the folder.
             if method == "sync/move", try await list(copy, foldersOnly: true) == nil { return CopyPlan() }
             items = try await list(source, foldersOnly: false) ?? []
             guard items.contains(where: { !Spelling.isPlain($0.path) }) else { return CopyPlan() }
         }
-        let there = toServer ? try await list(copy, foldersOnly: true) ?? []
-            : await Task.detached { CopyCheck.items(in: copy) }.value
         let isUpload = t.kind == .upload
+        let there = toServer ? try await list(copy, foldersOnly: isUpload) ?? []
+            : await Task.detached { CopyCheck.items(in: copy) }.value
         let plan = await Task.detached {
-            CopyPlan.make(source: items, there: NameTree(there.map(\.path)), standardNames: isUpload, toMac: !toServer)
+            CopyPlan.make(source: items, there: NameTree((toServer ? there.filter(\.isDir) : there).map(\.path)),
+                          filesThere: NameTree(there.map(\.path)), standardNames: isUpload, toMac: !toServer)
         }.value
         if plan.parts.count > 1 {
             AppLog.shared.add(.info, .app, "“\(t.name)”: \(plan.parts.count - 1) folder\(plan.parts.count == 2 ? " has a name" : "s have names") "
@@ -804,7 +825,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func rerun(_ t: Transfer) {
-        if t.kind == .move || t.kind == .copy, t.copied == nil, UserDefaults.standard.bool(forKey: PrefKey.readOnly) {
+        if t.kind == .move || t.kind == .copy || t.overwritesOnServer, t.copied == nil, UserDefaults.standard.bool(forKey: PrefKey.readOnly) {
             let message = "Read-only mode is on, so this can’t continue. Turn it off in Settings → Browser, then resume."
             if t.isActive { finish(t, .failed(message)) } else { t.status = .failed(message) }
             return
@@ -927,7 +948,13 @@ final class TransferManager: ObservableObject {
             t.pollFailures = 0
             guard (job["finished"] as? Bool) == true, t.jobID == id else { return }
 
-            let succeeded = (job["success"] as? Bool) == true
+            var succeeded = (job["success"] as? Bool) == true
+            if succeeded, t.isFolder, t.cancelRequested || t.restartRequested || t.pausedForConnection {
+                // rclone calls it a success too when it was stopped while it was still listing the files. If it's really
+                // done, Resume finds out quickly. But a folder that has been moved isn't there any more to resume.
+                succeeded = t.pausedForConnection ? false : await isMoved(t, client)
+                guard t.jobID == id, t.isRunning else { return }
+            }
             var err = (job["error"] as? String) ?? ""
             // (A batch is a success even if none of its runs was.)
             let results = (job["output"] as? [String: Any])?["results"] as? [[String: Any]] ?? []
@@ -956,6 +983,14 @@ final class TransferManager: ObservableObject {
                 handleFailure(t, error.localizedDescription)
             }
         }
+    }
+
+    /// Whether a folder that is moved isn't in its old place any more.
+    private func isMoved(_ t: Transfer, _ client: RcClient) async -> Bool {
+        guard t.kind == .move, case .job(_, let params) = t.engine, let source = params["srcFs"] as? String else { return false }
+        let folder = String(source.dropFirst(RemotePath.rootFs.count))
+        guard !folder.isEmpty, let r = try? await client.call("operations/stat", ["fs": RemotePath.rootFs, "remote": folder], quiet: true) else { return false }
+        return !(r["item"] is [String: Any])
     }
 
     // MARK: Comparing copies with the originals
@@ -1139,8 +1174,9 @@ final class TransferManager: ObservableObject {
         guard case .job(_, let params) = t.engine else { return .complete }
         if case .mac(let folder) = t.copies?.original {
             t.skippedLinks = await Task.detached { CopyCheck.symbolicLinks(in: folder) }.value
-        } else if t.kind == .download, let filter = params["_filter"] as? [String: [String]] {
-            t.skippedLinks = (filter["ExcludeRule"]?.count ?? 0) / 2          // see startDownload()
+        } else if t.kind == .download, let filter = params["_filter"] as? [String: Any] {
+            // (Swift takes both ways of writing "ä" for the same: see LocalLinks.rules().)
+            t.skippedLinks = Set((filter["ExcludeRule"] as? [String] ?? []).filter { $0.hasSuffix("/**") }).count
         }
         var tries = 0
         while true {
@@ -1268,6 +1304,13 @@ final class TransferManager: ObservableObject {
         if !t.leftOut.isEmpty {
             let leftOut = Set(t.leftOut.map(Spelling.id))
             files.removeAll { leftOut.contains(Spelling.id($0.name)) }
+        }
+        if case .mac(let folder) = c.copy, case .job(_, let params) = t.engine {
+            // What's behind a symbolic link on this Mac was skipped.
+            let ignoreCase = LocalLinks(params["_filter"] as? [String: Any]).ignoreCase
+            let links = await Task.detached { LocalLinks.rules(for: CopyCheck.symbolicLinkNames(in: folder)) }.value
+            let local = LocalLinks(["ExcludeRule": links, "IgnoreCase": ignoreCase])
+            files.removeAll { local.cover($0.name) }
         }
         guard case .server(let folder) = c.copy, files.contains(where: { !Spelling.isPlain($0.name) }) else { return files }
         // Where they are on the server, as it's written there.

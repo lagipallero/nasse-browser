@@ -187,10 +187,11 @@ enum LocalFiles {
     }
 
     /// Returns `dir/name`, or `dir/name 2.ext`, `dir/name 3.ext` … if it already exists.
-    static func uniqueURL(in dir: URL, name: String) -> URL {
+    /// `taken`: whether something will be there soon.
+    static func uniqueURL(in dir: URL, name: String, taken: (URL) -> Bool = { _ in false }) -> URL {
         let fm = FileManager.default
         var candidate = dir.appendingPathComponent(name)
-        guard fm.fileExists(atPath: candidate.path) else { return candidate }
+        guard fm.fileExists(atPath: candidate.path) || taken(candidate) else { return candidate }
         let base = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         var n = 2
@@ -198,7 +199,7 @@ enum LocalFiles {
             let newName = ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
             candidate = dir.appendingPathComponent(newName)
             n += 1
-        } while fm.fileExists(atPath: candidate.path)
+        } while fm.fileExists(atPath: candidate.path) || taken(candidate)
         return candidate
     }
 }

@@ -25,13 +25,68 @@ enum Spelling {
         if isPlain(path) { return [path] }
         let folder = RemotePath.parent(path), name = RemotePath.name(path)
         var out: [String] = []
-        for f in [folder, standard(folder)] {
+        for f in [folder, standard(folder), folder.decomposedStringWithCanonicalMapping] {
             for n in [name, standard(name), name.decomposedStringWithCanonicalMapping] {
                 let p = RemotePath.join(f, n)
                 if !out.contains(where: { same($0, p) }) { out.append(p) }
             }
         }
         return out
+    }
+}
+
+/// The symbolic links in a folder on this Mac: rclone doesn't see them, and would write through them. Made from the
+/// filter rules for them: "/link" and "/link/**".
+struct LocalLinks {
+    /// "Photo.JPG" and "photo.jpg" are the same on the disk, as they usually are on a Mac.
+    let ignoreCase: Bool
+    private var links: [[String]] = []
+
+    init(_ filter: [String: Any]?) {
+        ignoreCase = filter?["IgnoreCase"] as? Bool ?? false
+        for r in filter?["ExcludeRule"] as? [String] ?? [] where r.hasPrefix("/") && r.hasSuffix("/**") {
+            links.append(parts(String(r.dropFirst().dropLast(3))))
+        }
+    }
+
+    static func rules(for names: [String]) -> [String] {
+        names.flatMap(Spelling.variants).map(CopyCheck.filterRule).flatMap { [$0, $0 + "/**"] }
+    }
+
+    /// The filter for a folder on this Mac. rclone doesn't use "IgnoreCase" itself: see `CopyPlan.runs()`.
+    static func filter(for folder: URL) -> [String: Any] {
+        let cased = (try? folder.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames ?? false
+        var filter: [String: Any] = ["IgnoreCase": !cased]
+        let rules = rules(for: CopyCheck.symbolicLinkNames(in: folder))
+        if !rules.isEmpty { filter["ExcludeRule"] = rules }
+        return filter
+    }
+
+    /// (Swift takes both ways of writing "ä" for equal, as the disk does.)
+    private func parts(_ rule: String) -> [String] {
+        rule.split(separator: "/").map { ignoreCase ? $0.folding(options: .caseInsensitive, locale: nil) : String($0) }
+    }
+
+    /// Whether a path in the folder is a link, or behind one.
+    func cover(_ path: String) -> Bool {
+        guard !links.isEmpty, !path.isEmpty else { return false }
+        let p = parts(String(CopyCheck.filterRule(for: path).dropFirst()))
+        return links.contains { p.starts(with: $0) }
+    }
+
+    /// A rule for the whole folder, as one for a folder in it. Nil if it's about something else.
+    func rule(_ rule: String, inside folder: String) -> String? {
+        guard rule.hasPrefix("/") else { return rule }
+        let root = folder.isEmpty ? "" : String(CopyCheck.filterRule(for: folder).dropFirst())
+        let all = rule.split(separator: "/"), depth = root.split(separator: "/").count
+        guard all.count > depth, parts(all.prefix(depth).joined(separator: "/")) == parts(root) else { return nil }
+        let rest = "/" + all.dropFirst(depth).joined(separator: "/")
+        guard ignoreCase else { return rest }
+        // (rclone's own option for this would be for all the rules. By scalars: the rules can have "a" with separate dots.)
+        return rest.unicodeScalars.map { c in
+            let s = String(c), other = c.properties.isUppercase ? c.properties.lowercaseMapping : c.properties.uppercaseMapping
+            return other.unicodeScalars.count == 1 && !other.utf8.elementsEqual(s.utf8) ? "[\(s)\(other)]" : s
+        }.joined()
     }
 }
 
@@ -116,9 +171,10 @@ struct CopyPlan: Sendable {
 
     /// - Parameters:
     ///   - source: everything in the folder.
-    ///   - there: what the copy has already: at least the folders.
+    ///   - there: the folders that the copy has already, and on a Mac also the files.
+    ///   - filesThere: everything it has. (Not needed when uploading: the standard name is replaced anyway.)
     ///   - toMac: "ä" is the same there in both ways.
-    static func make(source: [Item], there: NameTree, standardNames: Bool, toMac: Bool) -> CopyPlan {
+    static func make(source: [Item], there: NameTree, filesThere: NameTree? = nil, standardNames: Bool, toMac: Bool) -> CopyPlan {
         let names = NameTree(source.map(\.path))
         var plan = CopyPlan(standardNames: standardNames && !names.hasLookalikes, hasLookalikes: names.hasLookalikes)
         var parts = [Part()], later: [[Int]: Part] = [:]
@@ -182,6 +238,18 @@ struct CopyPlan: Sendable {
                 }
             }
         }
+        if !toMac, let filesThere, filesThere.hasLookalikes {
+            // The copy has two files that look the same: rclone would take any of them for this one.
+            for file in source where !file.isDir && !Spelling.isPlain(file.path) {
+                let up = RemotePath.parent(file.path), name = RemotePath.name(file.path)
+                guard let part = partOf[Data(up.utf8)], let into = target[Data(up.utf8)], names.named(name, in: up).count == 1 else { continue }
+                let found = filesThere.named(name, in: into)
+                guard found.count > 1, found.contains(where: { Spelling.same($0, name) }),
+                      !plan.standardNames || Spelling.same(name, Spelling.standard(name)) else { continue }
+                exclude(file.path, part, isDir: false)
+                later[[part, 0], default: Part(source: parts[part].source, copy: parts[part].copy)].only.append(inside(parts[part].source, file.path))
+            }
+        }
         plan.parts = Array(parts.dropFirst().reversed()) + later.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map(\.value) + [parts[0]]
         return plan
     }
@@ -202,16 +270,14 @@ struct CopyPlan: Sendable {
             guard let fs = fs as? String, !inside.isEmpty else { return fs }
             return fs.hasSuffix(":") || fs.hasSuffix("/") ? fs + inside : fs + "/" + inside
         }
-        let excluded = (params["_filter"] as? [String: [String]])?["ExcludeRule"] ?? []
+        let filter = params["_filter"] as? [String: Any], links = LocalLinks(filter)
+        let excluded = filter?["ExcludeRule"] as? [String] ?? []
         var left = files
         return parts.compactMap { part in
-            // Rules that begin with "/" are for the whole folder.
-            let root = part.copy.isEmpty ? "/" : CopyCheck.filterRule(for: part.copy) + "/"
             // (Behind a symbolic link that's left out.)
-            if !part.copy.isEmpty, excluded.contains(where: { $0.hasPrefix("/") && $0.hasSuffix("/**") && root.hasPrefix($0.dropLast(2)) }) {
-                return nil
-            }
+            if links.cover(part.copy) { return nil }
             var p = params
+            p["_filter"] = nil
             p["srcFs"] = path(params["srcFs"], part.source)
             p["dstFs"] = path(params["dstFs"], part.copy)
             if !files.isEmpty {
@@ -219,22 +285,21 @@ struct CopyPlan: Sendable {
                 func isMine(_ f: String) -> Bool {
                     guard Self.contains(part.source, f) else { return false }
                     let f = Self.inside(part.source, f)
-                    return part.only.isEmpty ? !part.excluded.contains { Spelling.same($0, f) } : part.only.contains { Spelling.same($0, f) }
+                    return part.only.isEmpty ? !part.excluded.contains { $0.hasSuffix("/") ? f.utf8.starts(with: $0.utf8) : Spelling.same($0, f) }
+                        : part.only.contains { Spelling.same($0, f) }
                 }
-                let mine = left.filter(isMine)
-                guard !mine.isEmpty else { return nil }
+                let mine = left.filter { isMine($0) && !links.cover(RemotePath.join(part.copy, Self.inside(part.source, $0))) }
                 left.removeAll(where: isMine)
+                guard !mine.isEmpty else { return nil }
                 p["_filter"] = ["IncludeRule": mine.map { Self.inside(part.source, $0) }
-                    .flatMap { hasLookalikes ? [$0] : Spelling.variants($0) }.map(CopyCheck.filterRule)]
+                    .flatMap { hasLookalikes || !part.only.isEmpty ? [$0] : Spelling.variants($0) }.map(CopyCheck.filterRule)]
             } else if let list = part.list {
                 p["_filter"] = ["FilesFromRaw": [list]]
             } else if !part.only.isEmpty {
                 p["_filter"] = ["IncludeRule": part.only.map(CopyCheck.filterRule)]
                 p["createEmptySrcDirs"] = nil
             } else {
-                let rules = excluded.compactMap { r in
-                    !r.hasPrefix("/") ? r : r.hasPrefix(root) ? "/" + r.dropFirst(root.count) : nil
-                } + part.excluded.map { $0.hasSuffix("/") ? CopyCheck.filterRule(for: $0) + "**" : CopyCheck.filterRule(for: $0) }
+                let rules = excluded.compactMap { links.rule($0, inside: part.copy) } + part.excluded.map { $0.hasSuffix("/") ? CopyCheck.filterRule(for: $0) + "**" : CopyCheck.filterRule(for: $0) }
                 p["_filter"] = rules.isEmpty ? nil : ["ExcludeRule": rules]
             }
             return (part, p)

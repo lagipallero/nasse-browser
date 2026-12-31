@@ -97,7 +97,7 @@ struct UpdatePlan {
         if direction != .server {
             // On a Mac "Photo.JPG" usually is the same file as "photo.jpg": don't overwrite that one,
             // and don't look for a folder "Data" where there's a file or link "data".
-            var taken = Set(mac.keys.map { $0.lowercased() })
+            var taken = Set(mac.keys.map { $0.lowercased() } + report.links.map { $0.lowercased() })
             let notFolders = Set(mac.filter { !$0.value.isDir }.keys.map { $0.lowercased() } + report.links.map { $0.lowercased() })
             let m = missing(server, in: mac) { key in
                 var parent = RemotePath.parent(key)

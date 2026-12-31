@@ -15,7 +15,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import applog
 from .checks import (BOTH, LOCAL, OFFLINE, SERVER, UNAVAILABLE, UNKNOWN, Checksums, Copies, Place, Progress, local_copies)
 from .connection import Connection, describe
-from .copyplan import CopyPlan, Part
+from .copyplan import CopyPlan, Part, ignores_case
 from .dsm import Stopped
 from .rclone import RcError
 from .settings import Settings
@@ -73,6 +73,7 @@ class Report:
     on_server: dict[str, Item] = field(default_factory=dict)        # everything, by the path inside the folder
     on_local: dict[str, Item] = field(default_factory=dict)         # ("" is a compared file itself)
     unreadable: set[str] = field(default_factory=set)
+    ignores_case: bool = False      # this computer's disk takes "Photo.JPG" and "photo.jpg" for the same file
 
     @property
     def really_different(self) -> int:
@@ -136,12 +137,27 @@ class UpdatePlan:
                     self.downloads.append(d.path)
                     self.replaced_on_local.append(d.path)
 
+        # On such a disk, don't overwrite "photo.jpg" with "Photo.JPG", and don't look for a folder "Data" where there's
+        # a file or link "data".
+        links = {k.casefold() for k in report.links}
+        taken = {k.casefold() for k in local} | links
+        not_folders = {k.casefold() for k, i in local.items() if not i.is_dir} | links
+
+        def can_add(key: str) -> bool:
+            if not report.ignores_case:
+                return True
+            k = key.casefold()
+            if k in taken or any(p in not_folders for p in _parents(k)):
+                return False
+            taken.add(k)
+            return True
+
         def missing(items: dict[str, Item], other: dict[str, Item]) -> tuple[list[str], list[str]]:
             files, folders = [], []
             for key in sorted(items):
                 if key in other or blocked(key):
                     continue
-                if _unlistable(key):
+                if _unlistable(key) or (other is local and not can_add(key)):
                     self.skipped += 1
                 else:
                     (folders if items[key].is_dir else files).append(key)
@@ -454,7 +470,11 @@ class Comparison(QObject):
 
         def ready(_):
             if not cancel.is_set():
-                self._copy_all(plan, local, report, quietly=False)
+                try:
+                    self._copy_all(plan, local, report, quietly=False)
+                except OSError as e:            # the lists of files couldn't be saved
+                    failed(e)
+                    return
                 self._set(WAITING)
                 self.finished.emit()
 
@@ -485,7 +505,11 @@ class Comparison(QObject):
 
         def ready(_):
             # (Also if the window has closed meanwhile: this was asked for.)
-            transfers = self._copy_all(plan, local, report, quietly=True)
+            try:
+                transfers = self._copy_all(plan, local, report, quietly=True)
+            except OSError as e:
+                failed(e)
+                return
             if generation == self._generation:
                 self._fixing[item] = transfers
                 self._fix_timer.start()
@@ -706,7 +730,7 @@ class Comparison(QObject):
         st = self.settings
         r = Report(st.get("compare_folder_names" if self.is_dir else "compare_names"), st.get("compare_sizes"),
                    st.get("compare_contents"), st.get("compare_dates"), on_server=server, on_local=here,
-                   unreadable=set(unreadable), links=links)
+                   unreadable=set(unreadable), links=links, ignores_case=self.is_dir and ignores_case(local))
         r.name_differs = r.names and nfc(self.name) != nfc(os.path.basename(local))
 
         def different_contents(key: str) -> Difference:

@@ -351,10 +351,10 @@ def link_options(settings) -> QFileDialog.Options:
     return QFileDialog.Options() if settings.get("follow_links") else QFileDialog.DontResolveSymlinks
 
 
-def unique_path(directory: Path, name: str) -> Path:
-    """dir/name, or dir/name (2).ext … if it exists (like browsers do)."""
+def unique_path(directory: Path, name: str, taken=lambda path: False) -> Path:
+    """dir/name, or dir/name (2).ext … if it exists (like browsers do). `taken`: whether it will exist soon."""
     candidate = directory / name
-    if not candidate.exists():
+    if not candidate.exists() and not taken(candidate):
         return candidate
     stem, dot, ext = name.rpartition(".")
     if not dot or not stem:
@@ -363,7 +363,7 @@ def unique_path(directory: Path, name: str) -> Path:
     while True:
         new = f"{stem} ({n}).{ext}" if ext else f"{stem} ({n})"
         candidate = directory / new
-        if not candidate.exists():
+        if not candidate.exists() and not taken(candidate):
             return candidate
         n += 1
 

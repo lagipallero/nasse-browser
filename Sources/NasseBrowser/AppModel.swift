@@ -359,12 +359,22 @@ final class AppModel: ObservableObject {
             AppLog.shared.add(.info, .app, "Connecting to \(settings.url)…")
             SplashController.shared.show(hideBrowser: false)   // no-op if the launch splash is already up
         }
+        func checkWanted() throws {
+            if attempt != connectAttempt && connection == .disconnected { throw CancellationError() }
+        }
+        /// Disconnected meanwhile: what this attempt has started since then is stopped too.
+        func dropped() {
+            guard connection == .disconnected else { return }
+            daemon.stop()
+            VPNManager.shared.disconnect()
+        }
         do {
             // The VPN comes first: the server may only be reachable through it.
             let defaultPort = settings.scheme == "https" ? 443 : 80
             try await VPNManager.shared.ensureConnected(host: settings.host, port: Int(settings.port) ?? defaultPort) { [weak self] step in
                 self?.connectStep = step
             }
+            try checkWanted()
             connectStep = "Connecting to \(settings.displayName)…"
             if !daemon.isRunning || daemon.insecure != settings.allowSelfSigned {
                 if daemon.isRunning && TransferManager.shared.activeCount > 0 {
@@ -372,6 +382,7 @@ final class AppModel: ObservableObject {
                 }
                 try await daemon.start(insecure: settings.allowSelfSigned)
             }
+            try checkWanted()
             guard let client else { throw RcError(message: "rclone is not running.") }
 
             if rcloneVersion.isEmpty, let v = try? await client.call("core/version") {
@@ -413,7 +424,7 @@ final class AppModel: ObservableObject {
             let t0 = Date()
             try await verifyServer(client, timeout: Self.connectTimeout)
 
-            guard attempt == connectAttempt else { return }
+            guard attempt == connectAttempt else { return dropped() }
             latencyMs = Int(Date().timeIntervalSince(t0) * 1000)
             serverReachable = true
             serverBusy = false
@@ -429,7 +440,7 @@ final class AppModel: ObservableObject {
             refreshStorage()
             SynologySharing.shared.refresh()
         } catch {
-            guard attempt == connectAttempt else { return }
+            guard attempt == connectAttempt else { return dropped() }
             // The app always keeps trying by itself. Network trouble is retried every 10 s; anything
             // else (a wrong password, a certificate problem…) more and more slowly, up to every
             // 5 minutes, so the server doesn't block us for too many failed logins.

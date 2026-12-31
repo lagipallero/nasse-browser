@@ -17,7 +17,7 @@ from . import applog
 from .checks import (BOTH, OFFLINE, STOPPED, UNAVAILABLE, UNKNOWN, Checksums, CopiedFile, Copies, finished_runs, is_replaced, is_skipped,
                      list_differences, local_files, modification_dates, modified, server_files, start_runs, symbolic_links, walk)
 from .connection import Connection
-from .copyplan import CopyPlan, NameTree, Part, inside, takes_names_for_same
+from .copyplan import CopyPlan, LocalLinks, NameTree, Part, inside, link_rules, takes_names_for_same
 from .dsm import Stopped
 from .foldersizes import FolderSizes
 from .httpdownload import HTTPDownload, NetworkError, discard_partial
@@ -26,7 +26,7 @@ from .rclone import RcClient, RcError, tidy
 from .settings import Settings
 from .streamrelay import StreamRelay
 from .util import (Cancel, fmt_bytes, fmt_bytes_fixed, fmt_count, fmt_duration, fmt_duration_fixed, fmt_speed_fixed,
-                   in_parallel, nfc, on_main, rdisplay, reveal_in_file_manager, rfs, rname, run_async, run_thread, rwithin,
+                   in_parallel, nfc, on_main, rdisplay, reveal_in_file_manager, rfs, rname, run_async, run_thread,
                    tilde, with_port)
 
 UPLOAD, DOWNLOAD, MOVE, COPY = "upload", "download", "move", "copy"
@@ -324,6 +324,14 @@ class TransferManager(QObject):
         t.copies = copies
         return self._add(t, on_finish, quietly)
 
+    def is_taken(self, dest: Path, remote_path: str) -> bool:
+        """Whether another download uses this name: it's only there when it's complete. One that was stopped keeps its
+        name too, unless it's the same file: then the new one continues it."""
+        def key(p) -> str:
+            return nfc(nfc(str(p)).casefold())
+        return any(t.kind == DOWNLOAD and t.local_path is not None and key(t.local_path) == key(dest)
+                   and (t.active or (t.can_resume and t.source != rdisplay(remote_path))) for t in self.transfers)
+
     def cancel_and_remove(self, t: Transfer) -> None:
         """For previews that aren't wanted any more."""
         t.remove_when_stopped = True
@@ -510,6 +518,8 @@ class TransferManager(QObject):
                     others = plan.runs(p, not_replaced) if not_replaced else []
                     skipping = {k: v for k, v in config.items() if k != "IgnoreTimes"}
                     runs = plan.runs({**params, "_config": skipping}) + others
+                if not runs:
+                    raise RcError("What’s left to copy is behind symbolic links on this computer. They aren’t followed.")
                 return start_runs(client, method, runs)
 
             def started(r):
@@ -628,7 +638,8 @@ class TransferManager(QObject):
             self._rerun(t)
 
     def _rerun(self, t: Transfer) -> None:
-        if t.kind in (MOVE, COPY) and t.copied is None and self.settings.get("read_only"):
+        overwrites = t.kind == UPLOAD and t.engine[0] == "job" and bool((t.engine[2].get("_config") or {}).get("IgnoreTimes"))
+        if (t.kind in (MOVE, COPY) or overwrites) and t.copied is None and self.settings.get("read_only"):
             message = "Read-only mode is on, so this can’t continue. Turn it off in Settings → Browser, then resume."
             if t.active:
                 self._finish(t, FAILED, message)
@@ -794,7 +805,7 @@ class TransferManager(QObject):
                     pass
             return status, stats
 
-        def done(result):
+        def done(result, moved=None):
             t.polling = False
             status, stats = result
             if t.job_id != job or not t.running:
@@ -809,11 +820,18 @@ class TransferManager(QObject):
             results = (status.get("output") or {}).get("results") or []
             error = status.get("error") or next((r["error"] for r in results if isinstance(r.get("error"), str)), "")
             stopping = t.cancel_requested or t.restart_requested or t.paused_for_connection
+            # rclone calls it a success too when it was stopped while it was still listing the files. If it's really
+            # done, Resume finds out quickly. But a folder that has been moved isn't there any more to resume.
+            unsure = bool(stopping and t.is_folder and status.get("success"))
+            if unsure and moved is None:
+                self._is_moved(t, lambda moved: done(result, moved))
+                return
+            succeeded = status.get("success") and not error and (moved or not unsure)
             if t.remove_when_stopped:
                 self._finish(t, CANCELLED)
-            elif status.get("success") and not error and t.next_jobs and not stopping:
+            elif succeeded and t.next_jobs and not stopping:
                 self._start_next(t)
-            elif status.get("success") and not error and not t.next_jobs:
+            elif succeeded and not t.next_jobs:
                 self._remove_empty(t, lambda: self._copy_finished(t))
             elif t.paused_for_connection and not t.cancel_requested:
                 self._enter_waiting(t, "Connection lost")
@@ -851,6 +869,18 @@ class TransferManager(QObject):
                 self._handle_failure(t, str(e))
 
         run_async(lambda: client.call(method, params), started, failed)
+
+    def _is_moved(self, t: Transfer, then) -> None:
+        """Whether a folder that is moved isn't in its old place any more."""
+        source, client = t.engine[2].get("srcFs") or "", self.conn.client
+        folder = source[len(rfs()):]
+        if t.kind != MOVE or t.next_jobs or not folder or client is None:
+            then(False)
+            return
+        t.polling = True
+        run_async(lambda: not client.call("operations/stat", {"fs": rfs(), "remote": folder}, timeout=15,
+                                      quiet=True).get("item"),
+                  then, lambda e: then(False))
 
     def _remove_empty(self, t: Transfer, then) -> None:
         """After moving a folder in parts, empty folders can be left of it. (Only empty ones are removed.)"""
@@ -901,13 +931,16 @@ class TransferManager(QObject):
             if all(p.isascii() for p, is_dir in items if is_dir) and not NameTree(p for p, _ in items).has_lookalikes:
                 return CopyPlan(standard_names=True)
         same_names = False
+        files: list[str] = []           # (uploads replace the one with the standard name anyway)
         if copy.startswith(root):
-            there = [p for p, _ in on_server(copy, True) or []]
+            found = on_server(copy, t.kind == UPLOAD) or []
+            there, files = [p for p, is_dir in found if is_dir], [p for p, _ in found]
         else:
             same_names = NameTree(p for p, _ in items).has_lookalikes and takes_names_for_same(copy)
             # (With the links to folders: what's behind them is left out, see download_to().)
-            there = [n for n, e in walk(copy) if same_names or e.is_dir()]
-        plan = CopyPlan.make(items, NameTree(there), t.kind == UPLOAD, same_names)
+            found = [(n, e.is_dir()) for n, e in walk(copy)]
+            there, files = [n for n, is_dir in found if same_names or is_dir], [n for n, _ in found]
+        plan = CopyPlan.make(items, NameTree(there), t.kind == UPLOAD, same_names, NameTree(files))
         n = len(plan.parts) - 1
         if n:
             applog.log.add_threadsafe(applog.INFO, "App", f"“{t.name}”: {n} folder{' has a name' if n == 1 else 's have names'} "
@@ -1122,7 +1155,8 @@ class TransferManager(QObject):
         if t.copies and t.copies.original.is_local:
             t.skipped_links = len(symbolic_links(t.copies.original.path))
         elif t.kind == DOWNLOAD:
-            t.skipped_links = len((params.get("_filter") or {}).get("ExcludeRule") or []) // 2     # see download_to()
+            t.skipped_links = len({nfc(r) for r in (params.get("_filter") or {}).get("ExcludeRule") or []
+                                   if r.endswith("/**")})         # see link_rules()
         tries = 0
         while True:
             try:
@@ -1188,10 +1222,11 @@ class TransferManager(QObject):
                              [f.name for f in server_files(client, c.copy.path, c.copy)])
             standard = bool(t.plan and t.plan.standard_names)
             files = [replace(f, copy=c.copy.inside(there.resolve(f.name, standard))) for f in files]
-        if t.adds_only and c.copy.is_local:
+        if c.copy.is_local:
             # What's behind a symbolic link on this computer was skipped.
-            links = [c.copy.inside(name).path for name in symbolic_links(c.copy.path)]
-            files = [f for f in files if not any(rwithin(f.copy.path, link) for link in links)]
+            ignore_case = LocalLinks(t.engine[2].get("_filter")).ignore_case
+            links = LocalLinks({"ExcludeRule": link_rules(symbolic_links(c.copy.path)), "IgnoreCase": ignore_case})
+            files = [f for f in files if not links.cover(f.name)]
         return files
 
     def _check(self, f: CopiedFile, started: float, cancel: Cancel) -> tuple:

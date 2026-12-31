@@ -403,7 +403,12 @@ class SettingsTransfer(QObject):
             else:
                 done(self._missing(server, True))
 
-        run_thread(save_passwords, saved, failed)
+        def not_saved(e: Exception):
+            if plan.reconnects:
+                conn.connect_server()       # (or it would stay at "Connecting…")
+            failed(e)
+
+        run_thread(save_passwords, saved, not_saved)
 
     def _missing(self, server: ServerSettings, has_key_password: bool) -> list[str]:
         st, vpn, missing = self.settings, self.conn.vpn, []
