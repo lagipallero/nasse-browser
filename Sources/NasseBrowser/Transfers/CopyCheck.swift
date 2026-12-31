@@ -31,6 +31,13 @@ struct CopiedFile: Hashable, Sendable {
     // Of the original. If these change, the file has to be checked again.
     let size: Int64
     let modified: Date
+
+    // (Swift takes both ways of writing "ä" for the same, but they can be two files.)
+    static func == (a: CopiedFile, b: CopiedFile) -> Bool {
+        Spelling.same(a.name, b.name) && a.original == b.original && a.copy == b.copy && a.size == b.size && a.modified == b.modified
+    }
+
+    func hash(into hasher: inout Hasher) { hasher.combine(name) }
 }
 
 enum CopyCheck {
@@ -64,6 +71,17 @@ enum CopyCheck {
             if last == ".DS_Store" || last.hasPrefix("._") { continue }
             out.append(CopiedFile(name: name, original: .mac(local.appendingPathComponent(name)), copy: copy.inside(name),
                                   size: (a[.size] as? NSNumber)?.int64Value ?? 0, modified: a[.modificationDate] as? Date ?? .distantPast))
+        }
+        return out
+    }
+
+    /// Everything in a folder on this Mac that rclone copies.
+    static func items(in folder: String) -> [CopyPlan.Item] {
+        guard let e = FileManager.default.enumerator(atPath: folder) else { return [] }
+        var out: [CopyPlan.Item] = []
+        while let name = e.nextObject() as? String {
+            let type = e.fileAttributes?[.type] as? FileAttributeType
+            if type == .typeDirectory || type == .typeRegular { out.append(.init(path: name, isDir: type == .typeDirectory)) }
         }
         return out
     }

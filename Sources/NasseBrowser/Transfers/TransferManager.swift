@@ -178,14 +178,19 @@ final class Transfer: ObservableObject, Identifiable {
     }
 
     /// Merging: the files that weren't there before, which are the ones it copies. (Nil: not known yet.)
-    fileprivate var added: Set<String>?
+    fileprivate var added: Set<Data>?
     @Published fileprivate(set) var lookingForMissing = false
     /// Merging: files that were there before and aren't the same. They are left alone.
     @Published fileprivate(set) var existingDiffer: [String] = []
     /// Changes with every run.
     fileprivate var runNumber = 0
     /// Done, but there's something to look at.
-    var needsAttention: Bool { notVerified != nil || !existingDiffer.isEmpty }
+    var needsAttention: Bool { notVerified != nil || !existingDiffer.isEmpty || !leftOut.isEmpty }
+    /// Folders: which parts are copied by themselves. (Nil: not known yet.)
+    fileprivate var plan: CopyPlan?
+    fileprivate var givenPlan: CopyPlan?
+    /// Folder downloads: files that a Mac can't have, because another one's name looks the same.
+    @Published fileprivate(set) var leftOut: [String] = []
 
     /// What it copies to or from on the server.
     fileprivate var serverPaths: [String] {
@@ -220,6 +225,7 @@ final class Transfer: ObservableObject, Identifiable {
         runNumber += 1
         lookingForMissing = false
         existingDiffer = []
+        leftOut = []
         jobID = nil
         http = nil
         cancelRequested = false
@@ -344,15 +350,17 @@ final class TransferManager: ObservableObject {
     // MARK: Starting
 
     /// Runs an rclone rc method as an async job. `copies`: what to compare afterwards.
+    /// `plan`: how to copy the folder, if that's known already.
     /// `quietly`: doesn't open the Transfers window.
     @discardableResult
     func startJob(kind: Transfer.Kind, name: String, isFolder: Bool, source: String, destination: String,
                   localURL: URL? = nil, method: String, params: [String: Any],
-                  copies: Transfer.Copies? = nil, quietly: Bool = false,
+                  copies: Transfer.Copies? = nil, plan: CopyPlan? = nil, quietly: Bool = false,
                   onFinish: ((Bool, String?) -> Void)? = nil) -> Transfer {
         let t = Transfer(kind: kind, name: name, isFolder: isFolder, source: source, destination: destination,
                          localURL: localURL, engine: .job(method: method, params: params))
         t.copies = copies
+        t.givenPlan = plan
         return add(t, quietly: quietly, onFinish: onFinish)
     }
 
@@ -535,30 +543,35 @@ final class TransferManager: ObservableObject {
                     return
                 }
                 let run = t.runNumber
-                if t.addsOnly && t.added == nil {
-                    t.lookingForMissing = true
-                    do {
-                        let missing = try await listDifferences(params, client) {
-                            t.runNumber != run || !t.isRunning || t.cancelRequested || t.restartRequested || t.pausedForConnection
-                        }.missing
-                        guard t.runNumber == run, t.isRunning else { return }
-                        t.added = Set(missing)
-                    } catch {
-                        guard t.runNumber == run, t.isRunning else { return }
-                        if t.restartRequested && !t.cancelRequested { rerun(t) } else { handleFailure(t, error.localizedDescription) }
-                        return
-                    }
-                    t.lookingForMissing = false
-                }
-                var p = params
-                p["_async"] = true
-                if !t.different.isEmpty {
-                    // Damaged copies can have the right size, and then rclone would skip them.
-                    p["_config"] = ["IgnoreTimes": true]
-                    if t.isFolder { p["_filter"] = ["IncludeRule": t.different.map(CopyCheck.filterRule)] }
-                }
+                let isStopped = { t.runNumber != run || !t.isRunning || t.cancelRequested || t.restartRequested || t.pausedForConnection }
+                var plan = CopyPlan()
                 do {
-                    let r = try await client.call(method, p)
+                    if t.isFolder {
+                        t.lookingForMissing = t.addsOnly && t.added == nil
+                        if let given = t.givenPlan { plan = given } else { plan = try await makePlan(t, method, params, client, isStopped: isStopped) }
+                        guard t.runNumber == run, t.isRunning else { return }
+                        if isStopped() { throw CancellationError() }
+                        t.plan = plan
+                        t.leftOut = plan.leftOut
+                    }
+                    if t.addsOnly && t.added == nil {
+                        let missing = try await listDifferences(plan, params, client, isStopped: isStopped).missing
+                        guard t.runNumber == run, t.isRunning else { return }
+                        t.added = Set(missing.map(Spelling.id))
+                    }
+                } catch {
+                    guard t.runNumber == run, t.isRunning else { return }
+                    if t.restartRequested && !t.cancelRequested { rerun(t) } else { handleFailure(t, error.localizedDescription) }
+                    return
+                }
+                t.lookingForMissing = false
+                var p = params
+                // Damaged copies can have the right size, and then rclone would skip them.
+                var config = t.different.isEmpty ? params["_config"] as? [String: Any] ?? [:] : ["IgnoreTimes": true]
+                if plan.standardNames { config["NameTransform"] = ["all,nfc"] }
+                if !config.isEmpty { p["_config"] = config }
+                do {
+                    let r = try await start(method, t.isFolder ? plan.runs(p, files: t.different) : [(.init(), p)], client)
                     guard let id = (r["jobid"] as? NSNumber)?.intValue else {
                         finish(t, .failed("rclone did not return a job id."))
                         return
@@ -601,6 +614,70 @@ final class TransferManager: ObservableObject {
                 }
             }
         }
+    }
+
+    /// One job, also for several runs of rclone. Those go one after the other, as each one copies
+    /// several files at a time.
+    private func start(_ method: String, _ runs: [(part: CopyPlan.Part, params: [String: Any])], _ client: RcClient) async throws -> [String: Any] {
+        if runs.count == 1 { return try await client.call(method, runs[0].params.merging(["_async": true]) { $1 }) }
+        let folders = method == "operations/check" ? [] : runs.filter(\.part.isNew).map {
+            ["_path": "operations/mkdir", "fs": $0.params["dstFs"] ?? "", "remote": ""] as [String: Any]
+        }
+        do {
+            return try await client.call("job/batch", ["_async": true, "concurrency": 1,
+                                                       "inputs": folders + runs.map { $0.params.merging(["_path": method]) { $1 } }])
+        } catch let e as RcError where e.isNotFound {
+            throw RcError(message: "This folder has names with letters like “ä” stored in different ways, and copying it needs a newer version of rclone. Update it with “brew upgrade rclone”, and then quit and reopen nasse-browser.")
+        }
+    }
+
+    /// Looks for folders whose names are written differently on the two sides.
+    private func makePlan(_ t: Transfer, _ method: String, _ params: [String: Any], _ client: RcClient,
+                          isStopped: @escaping () -> Bool) async throws -> CopyPlan {
+        guard let source = params["srcFs"] as? String, let copy = params["dstFs"] as? String else { return CopyPlan() }
+        let root = RemotePath.rootFs
+        func path(_ fs: String) -> String { String(fs.dropFirst(root.count)) }
+        /// Nil: the folder isn't there.
+        func list(_ fs: String, foldersOnly: Bool) async throws -> [CopyPlan.Item]? {
+            let folder = path(fs)
+            if !folder.isEmpty {
+                guard try await client.call("operations/stat", ["fs": root, "remote": folder])["item"] is [String: Any] else { return nil }
+            }
+            let status = try await finishedJob("operations/list", [
+                "fs": root, "remote": folder, "_config": ["Checkers": 16],
+                "opt": ["recurse": true, "dirsOnly": foldersOnly, "noModTime": true, "noMimeType": true],
+            ], client, isStopped: isStopped)
+            guard (status["success"] as? Bool) == true else { throw RcError(message: RcClient.tidy(status["error"] as? String ?? "The folder can’t be listed.")) }
+            return ((status["output"] as? [String: Any])?["list"] as? [[String: Any]] ?? []).compactMap { e in
+                (e["Path"] as? String).map { .init(path: CopyPlan.inside(folder, $0), isDir: e["IsDir"] as? Bool ?? false) }
+            }
+        }
+        let toServer = copy.hasPrefix(root)
+        let items: [CopyPlan.Item]
+        if !source.hasPrefix(root) {                        // upload
+            items = await Task.detached { CopyCheck.items(in: source) }.value
+            // (Files with a different name are found by rclone.)
+            guard items.contains(where: { $0.isDir && !Spelling.isPlain($0.path) }) else { return CopyPlan(standardNames: true) }
+        } else {
+            // A move to a new place just renames the folder.
+            if method == "sync/move", try await list(copy, foldersOnly: true) == nil { return CopyPlan() }
+            items = try await list(source, foldersOnly: false) ?? []
+            guard items.contains(where: { !Spelling.isPlain($0.path) }) else { return CopyPlan() }
+        }
+        let there = toServer ? try await list(copy, foldersOnly: true) ?? []
+            : await Task.detached { CopyCheck.items(in: copy) }.value
+        let isUpload = t.kind == .upload
+        let plan = await Task.detached {
+            CopyPlan.make(source: items, there: NameTree(there.map(\.path)), standardNames: isUpload, toMac: !toServer)
+        }.value
+        if plan.parts.count > 1 {
+            AppLog.shared.add(.info, .app, "“\(t.name)”: \(plan.parts.count - 1) folder\(plan.parts.count == 2 ? " has a name" : "s have names") "
+                + "with letters like “ä” stored in another way in the source or the copy, or twice. Copying \(plan.parts.count == 2 ? "it" : "them") separately")
+        }
+        for f in plan.leftOut.prefix(20) {
+            AppLog.shared.add(.warning, .app, "“\(f)” in “\(t.name)” isn’t copied: another file’s name looks the same, and a Mac can’t have both")
+        }
+        return plan
     }
 
     private func httpFinished(_ t: Transfer, _ error: Error?) {
@@ -820,10 +897,19 @@ final class TransferManager: ObservableObject {
             t.pollFailures = 0
             guard (job["finished"] as? Bool) == true, t.jobID == id else { return }
 
-            let ok = (job["success"] as? Bool) == true
-            let err = (job["error"] as? String) ?? ""
+            let succeeded = (job["success"] as? Bool) == true
+            var err = (job["error"] as? String) ?? ""
+            // (A batch is a success even if none of its runs was.)
+            let results = (job["output"] as? [String: Any])?["results"] as? [[String: Any]] ?? []
+            if err.isEmpty { err = results.compactMap { $0["error"] as? String }.first ?? "" }
             _ = try? await client.call("core/stats-delete", group, quiet: true)
-            if ok {
+            if succeeded && err.isEmpty {
+                if t.kind == .move, let plan = t.plan, plan.parts.count > 1, case .job(_, let params) = t.engine, let source = params["srcFs"] as? String {
+                    // What's left are empty folders, if anything. (Only empty ones are removed.)
+                    let folder = String(source.dropFirst(RemotePath.rootFs.count))
+                    if !folder.isEmpty { _ = try? await client.call("operations/rmdirs", ["fs": RemotePath.rootFs, "remote": folder], quiet: true) }
+                    guard t.jobID == id, t.isRunning else { return }
+                }
                 copyFinished(t)
             } else if t.pausedForConnection && !t.cancelRequested {
                 enterWaiting(t, "Connection lost")
@@ -898,7 +984,7 @@ final class TransferManager: ObservableObject {
             t.checkingList = false
             switch result {
             case .complete:
-                t.isComplete = true
+                t.isComplete = t.leftOut.isEmpty
             case .missing(let names):
                 t.copied = nil
                 // (Merging again would leave incomplete ones as they are.)
@@ -943,8 +1029,8 @@ final class TransferManager: ObservableObject {
             return
         }
         guard !Task.isCancelled, t.status == .verifying else { return }
-        let otherSize = Set(t.existingDiffer)
-        let left = all.filter { !t.verified.contains($0) && !otherSize.contains($0.name) }
+        let otherSize = Set(t.existingDiffer.map(Spelling.id))
+        let left = all.filter { !t.verified.contains($0) && !otherSize.contains(Spelling.id($0.name)) }
         t.filesToVerify = all.count
         t.verifiedFiles = all.count - left.count
         t.bytesToVerify = all.reduce(0) { $0 + $1.size }
@@ -965,7 +1051,7 @@ final class TransferManager: ObservableObject {
                 guard !Task.isCancelled else { break }
                 switch result {
                 case .same: t.verified.insert(f)
-                case .different where t.addsOnly && t.added?.contains(f.name) != true:
+                case .different where t.addsOnly && t.added?.contains(Spelling.id(f.name)) != true:
                     t.existingDiffer.append(f.name)
                 case .different(let wasEdited):
                     different.append(f.name)
@@ -1030,12 +1116,12 @@ final class TransferManager: ObservableObject {
         while true {
             do {
                 guard let client = AppModel.shared.client else { throw RcError(message: "Not connected to rclone.") }
-                var (missing, differ) = try await listDifferences(params, client) { Task.isCancelled }
+                var (missing, differ) = try await listDifferences(t.plan ?? CopyPlan(), params, client) { Task.isCancelled }
                 if t.addsOnly {
                     // What was there before the merge may differ, but what it copied may not.
                     let added = t.added ?? []
-                    t.existingDiffer = differ.filter { !added.contains($0) }.sorted()
-                    differ = differ.filter(added.contains)
+                    t.existingDiffer = differ.filter { !added.contains(Spelling.id($0)) }.sorted()
+                    differ = differ.filter { added.contains(Spelling.id($0)) }
                 }
                 missing += differ
                 if missing.isEmpty { return .complete }
@@ -1054,13 +1140,40 @@ final class TransferManager: ObservableObject {
 
     /// The files of a folder that aren't in the copy, or have another size there. rclone lists both
     /// sides itself, so names and filters work the same way as when it copies them.
-    private func listDifferences(_ params: [String: Any], _ client: RcClient,
-                                 isStopped: () -> Bool) async throws -> (missing: [String], differ: [String]) {
+    private func listDifferences(_ plan: CopyPlan, _ params: [String: Any], _ client: RcClient,
+                                 isStopped: @escaping () -> Bool) async throws -> (missing: [String], differ: [String]) {
         var p = params.filter { ["srcFs", "dstFs", "_filter"].contains($0.key) }
-        for key in ["_async", "oneWay", "missingOnDst", "differ", "error"] { p[key] = true }
+        for key in ["oneWay", "missingOnDst", "differ", "error"] { p[key] = true }
         p["_config"] = ["SizeOnly": true]
-        let start = try await client.call("operations/check", p)
-        guard let id = (start["jobid"] as? NSNumber)?.intValue else { throw RcError(message: "rclone did not return a job id.") }
+        let runs = plan.runs(p)
+        let status = try await finishedJob("operations/check", runs, client, isStopped: isStopped)
+        let out = status["output"] as? [String: Any] ?? [:]
+        let results = runs.count == 1 ? [out] : out["results"] as? [[String: Any]] ?? []
+        guard results.count == runs.count else { throw RcError(message: RcClient.tidy(status["error"] as? String ?? "The folders can’t be compared.")) }
+        var missing: [String] = [], differ: [String] = []
+        for (run, out) in zip(runs, results) {
+            if (out["success"] as? Bool) == true { continue }
+            func names(_ key: String) -> [String] { out[key] as? [String] ?? [] }
+            let result = out["status"] as? String ?? out["error"] as? String ?? status["error"] as? String ?? ""
+            // If a folder couldn't be listed, its files count as missing too. Then the result
+            // tells the error instead of the number of differences.
+            guard names("error").isEmpty, result.hasSuffix("differences found") else { throw RcError(message: RcClient.tidy(result)) }
+            missing += names("missingOnDst").map { RemotePath.join(run.part.source, $0) }
+            differ += names("differ").map { RemotePath.join(run.part.source, $0) }
+        }
+        return (missing, differ)
+    }
+
+    private func finishedJob(_ method: String, _ params: [String: Any], _ client: RcClient,
+                             isStopped: () -> Bool) async throws -> [String: Any] {
+        try await finishedJob(method, [(.init(), params)], client, isStopped: isStopped)
+    }
+
+    /// Runs a job, waits for it, and returns its status.
+    private func finishedJob(_ method: String, _ runs: [(part: CopyPlan.Part, params: [String: Any])], _ client: RcClient,
+                             isStopped: () -> Bool) async throws -> [String: Any] {
+        let job = try await start(method, runs, client)
+        guard let id = (job["jobid"] as? NSNumber)?.intValue else { throw RcError(message: "rclone did not return a job id.") }
         var wait: UInt64 = 100_000_000
         var status: [String: Any]
         repeat {
@@ -1073,15 +1186,7 @@ final class TransferManager: ObservableObject {
             status = try await client.call("job/status", ["jobid": id])
         } while (status["finished"] as? Bool) != true
         _ = try? await client.call("core/stats-delete", ["group": "job/\(id)"], quiet: true)
-
-        let out = status["output"] as? [String: Any] ?? [:]
-        if (status["success"] as? Bool) == true, (out["success"] as? Bool) == true { return ([], []) }
-        func names(_ key: String) -> [String] { out[key] as? [String] ?? [] }
-        let result = out["status"] as? String ?? status["error"] as? String ?? ""
-        // If a folder couldn't be listed, its files count as missing too. Then the result
-        // tells the error instead of the number of differences.
-        guard names("error").isEmpty, result.hasSuffix("differences found") else { throw RcError(message: RcClient.tidy(result)) }
-        return (names("missingOnDst"), names("differ"))
+        return status
     }
 
     private func copyExists(_ params: [String: Any], _ client: RcClient) async throws -> Bool {
@@ -1107,7 +1212,19 @@ final class TransferManager: ObservableObject {
             all = try await CopyCheck.files(on: client, in: path, copiedTo: c.copy)
         }
         // (Swift takes both ways of writing "ä" for the same.)
-        return c.only.map { only in all.filter { only.contains($0.name) } } ?? all
+        var files = c.only.map { only in all.filter { only.contains($0.name) } } ?? all
+        if !t.leftOut.isEmpty {
+            let leftOut = Set(t.leftOut.map(Spelling.id))
+            files.removeAll { leftOut.contains(Spelling.id($0.name)) }
+        }
+        guard case .server(let folder) = c.copy, files.contains(where: { !Spelling.isPlain($0.name) }) else { return files }
+        // Where they are on the server, as it's written there.
+        guard let client = AppModel.shared.client else { throw RcError(message: "Not connected to rclone.") }
+        let there = NameTree(try await CopyCheck.files(on: client, in: folder, copiedTo: c.copy).map(\.name))
+        return files.map { f in
+            CopiedFile(name: f.name, original: f.original, copy: c.copy.inside(there.resolve(f.name, preferStandard: t.kind == .upload)),
+                       size: f.size, modified: f.modified)
+        }
     }
 
     private func check(_ f: CopiedFile, started: Date) async -> CopyCheck.Result {

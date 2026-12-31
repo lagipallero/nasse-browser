@@ -280,6 +280,16 @@ def nfc(s: str) -> str:
     return s if s.isascii() else unicodedata.normalize("NFC", s)
 
 
+def has_lookalike(name: str, names: list[str]) -> bool:
+    return any(n != name and nfc(n) == nfc(name) for n in names)
+
+
+def new_name(name: str, names: list[str]) -> str:
+    """How a new item's name is written on the server: in the standard way, as Windows, Linux and Synology's apps do.
+    `names`: all that are copied at once. If two of them look the same, they stay two."""
+    return name if has_lookalike(name, names) else nfc(name)
+
+
 def url_encode_path(path: str) -> str:
     return "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
 

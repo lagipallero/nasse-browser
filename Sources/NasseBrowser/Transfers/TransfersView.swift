@@ -280,6 +280,11 @@ struct TransferRow: View {
                 s += "\n\(transfer.skippedLinks) symbolic link\(transfer.skippedLinks == 1 ? "" : "s") "
                     + (transfer.kind == .download ? "in the folder on this Mac skipped" : transfer.skippedLinks == 1 ? "wasn’t copied" : "weren’t copied")
             }
+            if let first = transfer.leftOut.first {
+                let n = transfer.leftOut.count
+                s += n == 1 ? "\n“\(first)” wasn’t copied: another file’s name looks the same, and a Mac can’t have both."
+                    : "\n\(n.formatted()) files weren’t copied, e.g. “\(first)”: other files’ names look the same, and a Mac can’t have both."
+            }
             if let first = transfer.existingDiffer.first {
                 let n = transfer.existingDiffer.count
                 s += n == 1 ? "\n“\(first)” was there already and is different. It was left alone."

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
@@ -13,14 +14,15 @@ from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QProgress
                                QScrollArea, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from . import applog
-from .checks import (BOTH, OFFLINE, STOPPED, UNAVAILABLE, UNKNOWN, Checksums, CopiedFile, Copies, filter_rule, list_differences,
-                     local_files, modified, server_files, symbolic_links)
+from .checks import (BOTH, OFFLINE, STOPPED, UNAVAILABLE, UNKNOWN, Checksums, CopiedFile, Copies, finished_runs, is_skipped, list_differences,
+                     local_files, modified, server_files, start_runs, symbolic_links, walk)
 from .connection import Connection
+from .copyplan import CopyPlan, NameTree, Part, inside, takes_names_for_same
 from .dsm import Stopped
 from .foldersizes import FolderSizes
 from .httpdownload import HTTPDownload, NetworkError, discard_partial
 from .icons import file_icon, theme_icon
-from .rclone import RcError, tidy
+from .rclone import RcClient, RcError, tidy
 from .settings import Settings
 from .streamrelay import StreamRelay
 from .util import (Cancel, fmt_bytes, fmt_bytes_fixed, fmt_count, fmt_duration, fmt_duration_fixed, fmt_speed_fixed,
@@ -56,6 +58,8 @@ class Transfer:
         self.current_file: str | None = None
         self.attempts = 1
         self.job_id: int | None = None
+        self.job_group = ""             # where rclone counts what it copies
+        self.next_jobs: list[tuple[str, dict]] = []     # what to start when the job is done (see start_runs())
         self.http: HTTPDownload | None = None
         self.cancel_requested = self.restart_requested = self.paused_for_connection = False
         self.poll_failures = 0
@@ -88,6 +92,11 @@ class Transfer:
         self.added: set[str] | None = None
         self.looking_for_missing = False
         self.existing_differ: list[str] = []
+        # Folders: which parts are copied by themselves (None: not known yet), and files that can't be in the copy,
+        # because another one's name looks the same (see CopyPlan).
+        self.plan: CopyPlan | None = None
+        self.given_plan: CopyPlan | None = None
+        self.left_out: list[str] = []
         # Streams. The relay stays open after the stream goes idle, so pressing play again in the
         # player just works.
         self.relay: StreamRelay | None = None
@@ -125,7 +134,7 @@ class Transfer:
     @property
     def needs_attention(self) -> bool:
         """Done, but there's something to look at."""
-        return bool(self.not_verified or self.existing_differ)
+        return bool(self.not_verified or self.existing_differ or self.left_out)
 
     @property
     def server_paths(self) -> list[str]:
@@ -161,7 +170,8 @@ class Transfer:
         self.run_started = time.time()
         self.copied, self.announced = None, False
         self.is_verified = self.is_complete = self.looking_for_missing = self.checking_list = False
-        self.not_verified, self.existing_differ = "", []
+        self.not_verified, self.existing_differ, self.left_out = "", [], []
+        self.next_jobs = []
         if not self.is_http:  # a re-run rclone job reports only the work that is left
             self.bytes = self.total = self.files_done = self.files_total = 0
 
@@ -281,10 +291,12 @@ class TransferManager(QObject):
 
     def start_job(self, kind: str, name: str, is_folder: bool, source: str, destination: str,
                   method: str, params: dict, local_path: Path | None = None, on_finish=None,
-                  copies: Copies | None = None, quietly: bool = False, is_preview: bool = False) -> Transfer:
-        """`copies`: what to compare afterwards. `quietly`: doesn't open the Transfers window."""
+                  copies: Copies | None = None, quietly: bool = False, is_preview: bool = False,
+                  plan: CopyPlan | None = None) -> Transfer:
+        """`copies`: what to compare afterwards. `quietly`: doesn't open the Transfers window. `plan`: how to copy the
+        folder, if that's known already."""
         t = Transfer(kind, name, is_folder, source, destination, local_path, ("job", method, params), is_preview)
-        t.copies = copies
+        t.copies, t.given_plan = copies, plan
         return self._add(t, on_finish, quietly)
 
     def start_file_download(self, remote_path: str, dest: Path, on_finish=None, copies: Copies | None = None,
@@ -449,30 +461,38 @@ class TransferManager(QObject):
                 return
 
             looks_first = t.adds_only and t.added is None
-            t.looking_for_missing = looks_first
+            t.looking_for_missing = looks_first and t.is_folder
 
             def not_wanted() -> bool:
                 return t.run_number != run or not t.running or t.cancel_requested or t.restart_requested
 
             def start():
-                if looks_first:
-                    t.added = {nfc(n) for n in list_differences(params, client, not_wanted)[0]}
-                    t.looking_for_missing = False
+                plan = CopyPlan()
+                if t.is_folder:
+                    plan = t.given_plan or self._make_plan(t, method, params, client, not_wanted)
                     if not_wanted():
                         raise Stopped()
-                p = {**params, "_async": True}
-                if t.different:
-                    # Damaged copies can have the right size, and then rclone would skip them.
-                    p["_config"] = {"IgnoreTimes": True}
-                    if t.is_folder:
-                        p["_filter"] = {"IncludeRule": [filter_rule(n) for n in t.different]}
-                return client.call(method, p)
+                    t.plan, t.left_out = plan, list(plan.left_out)
+                if looks_first:
+                    added = set(list_differences(plan, params, client, not_wanted)[0])
+                    if not_wanted():
+                        raise Stopped()
+                    t.added = added
+                t.looking_for_missing = False
+                # Damaged copies can have the right size, and then rclone would skip them.
+                config = {"IgnoreTimes": True} if t.different else dict(params.get("_config") or {})
+                if plan.standard_names:
+                    config["NameTransform"] = ["all,nfc"]
+                p = {**params, "_config": config} if config else params
+                return start_runs(client, method, plan.runs(p, t.different) if t.is_folder else [(Part(), p)])
 
             def started(r):
+                job, following = r
                 if t.run_number != run or not t.running:       # waiting for the connection meanwhile
-                    run_async(lambda: client.call("job/stop", {"jobid": r.get("jobid")}, quiet=True))
+                    run_async(lambda: client.call("job/stop", {"jobid": job}, quiet=True))
                     return
-                t.job_id = r.get("jobid")
+                t.job_id, t.next_jobs = job, following
+                t.job_group = following[0][1]["_group"] if following else f"job/{job}"
                 if t.cancel_requested or t.restart_requested:
                     run_async(lambda: client.call("job/stop", {"jobid": t.job_id}, quiet=True))
                 self._poll.start()
@@ -487,7 +507,7 @@ class TransferManager(QObject):
                 else:
                     self._handle_failure(t, str(e))
 
-            (run_thread if looks_first else run_async)(start, started, failed)
+            (run_thread if t.is_folder else run_async)(start, started, failed)
         else:
             remote_path = t.engine[1]
 
@@ -733,7 +753,7 @@ class TransferManager(QObject):
             self._handle_failure(t, "rclone stopped.")
             return
         t.polling = True
-        group = {"group": f"job/{job}"}
+        group = {"group": t.job_group}
 
         def fetch():
             status = client.call("job/status", {"jobid": job}, quiet=True)
@@ -741,7 +761,7 @@ class TransferManager(QObject):
                 stats = client.call("core/stats", group, quiet=True)
             except RcError:
                 stats = None
-            if status.get("finished"):
+            if status.get("finished") and not t.next_jobs:
                 try:
                     client.call("core/stats-delete", group, quiet=True)
                 except RcError:
@@ -759,10 +779,16 @@ class TransferManager(QObject):
             if not status.get("finished"):
                 self._changed(t)
                 return
+            # (Several runs together are a success even if none of them was.)
+            results = (status.get("output") or {}).get("results") or []
+            error = status.get("error") or next((r["error"] for r in results if isinstance(r.get("error"), str)), "")
+            stopping = t.cancel_requested or t.restart_requested or t.paused_for_connection
             if t.remove_when_stopped:
                 self._finish(t, CANCELLED)
-            elif status.get("success"):
-                self._copy_finished(t)
+            elif status.get("success") and not error and t.next_jobs and not stopping:
+                self._start_next(t)
+            elif status.get("success") and not error and not t.next_jobs:
+                self._remove_empty(t, lambda: self._copy_finished(t))
             elif t.paused_for_connection and not t.cancel_requested:
                 self._enter_waiting(t, "Connection lost")
             elif t.restart_requested and not t.cancel_requested:
@@ -770,7 +796,7 @@ class TransferManager(QObject):
             elif t.cancel_requested:
                 self._finish(t, CANCELLED)
             else:
-                self._handle_failure(t, tidy(status.get("error") or "Transfer failed."))
+                self._handle_failure(t, tidy(error or "Transfer failed."))
 
         def failed(e):
             t.polling = False
@@ -779,6 +805,92 @@ class TransferManager(QObject):
                 self._handle_failure(t, str(e))
 
         run_async(fetch, done, failed)
+
+    def _start_next(self, t: Transfer) -> None:
+        """The next part of a folder, with versions of rclone that can't run several at once."""
+        client, (method, params), run = self.conn.client, t.next_jobs.pop(0), t.run_number
+        t.polling = True
+
+        def started(r):
+            t.polling = False
+            job = r.get("jobid")
+            if t.run_number == run and t.running:
+                t.job_id = job
+            if t.run_number != run or not t.running or t.cancel_requested or t.restart_requested or t.paused_for_connection:
+                run_async(lambda: client.call("job/stop", {"jobid": job}, quiet=True))
+
+        def failed(e):
+            t.polling = False
+            if t.run_number == run and t.running:
+                self._handle_failure(t, str(e))
+
+        run_async(lambda: client.call(method, params), started, failed)
+
+    def _remove_empty(self, t: Transfer, then) -> None:
+        """After moving a folder in parts, empty folders can be left of it. (Only empty ones are removed.)"""
+        source = t.engine[2].get("srcFs") or ""
+        folder, client, job = source[len(rfs()):], self.conn.client, t.job_id
+        if t.kind != MOVE or not t.plan or len(t.plan.parts) < 2 or not folder or client is None:
+            then()
+            return
+        t.polling = True
+
+        def done(_):
+            t.polling = False
+            if t.job_id == job and t.running:
+                then()
+
+        run_async(lambda: client.call("operations/rmdirs", {"fs": rfs(), "remote": folder}, quiet=True), done, done)
+
+    # ---------------------------------------------------------------- folders whose names are written differently
+
+    @staticmethod
+    def _make_plan(t: Transfer, method: str, params: dict, client: RcClient, stopped) -> CopyPlan:
+        """Blocks. Looks for folders whose names are written differently on the two sides."""
+        source, copy, root = params["srcFs"], params["dstFs"], rfs()
+
+        def on_server(fs: str, folders_only: bool) -> list[tuple[str, bool]] | None:
+            """None: the folder isn't there."""
+            folder = fs[len(root):]
+            if folder and not client.call("operations/stat", {"fs": root, "remote": folder}).get("item"):
+                return None
+            out = finished_runs(client, "operations/list", [(Part(), {
+                "fs": root, "remote": folder, "_config": {"Checkers": 16},
+                "opt": {"recurse": True, "dirsOnly": folders_only, "noModTime": True, "noMimeType": True}})], stopped)[0]
+            if out.get("error"):
+                raise RcError(tidy(out["error"]))
+            return [(inside(folder, e["Path"]), bool(e.get("IsDir"))) for e in out.get("list") or [] if e.get("Path")]
+
+        if source.startswith(root):
+            # A move to a new place just renames the folder.
+            if method == "sync/move" and on_server(copy, True) is None:
+                return CopyPlan()
+            items = on_server(source, False) or []
+            if all(p.isascii() for p, _ in items):
+                return CopyPlan()
+        else:
+            items = [(n, e.is_dir(follow_symlinks=False)) for n, e in walk(source)
+                     if not e.is_symlink() and not is_skipped(e.name)]
+            # (Files with a different name are found by rclone.)
+            if all(p.isascii() for p, is_dir in items if is_dir) and not NameTree(p for p, _ in items).has_lookalikes:
+                return CopyPlan(standard_names=True)
+        same_names = False
+        if copy.startswith(root):
+            there = [p for p, _ in on_server(copy, True) or []]
+        else:
+            same_names = NameTree(p for p, _ in items).has_lookalikes and takes_names_for_same(copy)
+            # (With the links to folders: what's behind them is left out, see download_to().)
+            there = [n for n, e in walk(copy) if same_names or e.is_dir()]
+        plan = CopyPlan.make(items, NameTree(there), t.kind == UPLOAD, same_names)
+        n = len(plan.parts) - 1
+        if n:
+            applog.log.add_threadsafe(applog.INFO, "App", f"“{t.name}”: {n} folder{' has a name' if n == 1 else 's have names'} "
+                                      "with letters like “ä” stored in another way in the source or the copy, or twice. "
+                                      f"Copying {'it' if n == 1 else 'them'} separately")
+        for f in plan.left_out[:20]:
+            applog.log.add_threadsafe(applog.WARNING, "App", f"“{f}” in “{t.name}” isn’t copied: another file’s name looks the "
+                                      "same, and this disk can’t have both")
+        return plan
 
     # ---------------------------------------------------------------- comparing copies with the originals
 
@@ -872,7 +984,7 @@ class TransferManager(QObject):
                 return
 
             def complete():
-                t.checking_list, t.is_complete, t.existing_differ = False, True, existing_differ
+                t.checking_list, t.is_complete, t.existing_differ = False, not t.left_out, existing_differ
                 if self._compares_checksums(t):
                     self._announce(t)
                 self._changed(t)
@@ -914,7 +1026,7 @@ class TransferManager(QObject):
             nonlocal edited
             if result[0] == "same":
                 pass
-            elif result[0] == "different" and t.adds_only and nfc(f.name) not in added:
+            elif result[0] == "different" and t.adds_only and f.name not in added:
                 differ_before.append(f.name)
             elif result[0] == "different":
                 different.append(f.name)
@@ -991,13 +1103,13 @@ class TransferManager(QObject):
                 client = self.conn.client
                 if client is None:
                     raise RcError("Not connected to rclone.")
-                missing, differ = list_differences(params, client, cancel.is_set)
+                missing, differ = list_differences(t.plan or CopyPlan(), params, client, cancel.is_set)
                 before: list[str] = []
                 if t.adds_only:
                     # What was there before the merge may differ, but what it copied may not.
                     added = t.added or set()
-                    before = sorted(n for n in differ if nfc(n) not in added)
-                    differ = [n for n in differ if nfc(n) in added]
+                    before = sorted(n for n in differ if n not in added)
+                    differ = [n for n in differ if n in added]
                 missing = sorted(missing + differ)
                 if not missing:
                     return "complete", None, before
@@ -1038,18 +1150,23 @@ class TransferManager(QObject):
                 size = t.total
             date = modified(c.original.path) if c.original.is_local else None
             return [CopiedFile(t.name, c.original, c.copy, size, date or 0)]
-        if c.original.is_local:
-            files = local_files(c.original.path, c.copy)
-        else:
-            client = self.conn.client
-            if client is None:
-                raise RcError("Not connected to rclone.")
-            files = server_files(client, c.original.path, c.copy)
-            if t.adds_only and c.copy.is_local:
-                # What's behind a symbolic link on this computer was skipped.
-                links = {nfc(name) for name in symbolic_links(c.copy.path)}
-                files = [f for f in files if not any(rwithin(nfc(f.name), link) for link in links)]
-        return files if c.only is None else [f for f in files if nfc(f.name) in c.only]
+        client = self.conn.client
+        if client is None:
+            raise RcError("Not connected to rclone.")
+        files = local_files(c.original.path, c.copy) if c.original.is_local else server_files(client, c.original.path, c.copy)
+        left_out = set(t.left_out)
+        files = [f for f in files if f.name not in left_out and (c.only is None or nfc(f.name) in c.only)]
+        if not all(f.name.isascii() for f in files):
+            # Where they are, as it's written there.
+            there = NameTree([n for n, _ in walk(c.copy.path)] if c.copy.is_local else
+                             [f.name for f in server_files(client, c.copy.path, c.copy)])
+            standard = bool(t.plan and t.plan.standard_names)
+            files = [replace(f, copy=c.copy.inside(there.resolve(f.name, standard))) for f in files]
+        if t.adds_only and c.copy.is_local:
+            # What's behind a symbolic link on this computer was skipped.
+            links = [c.copy.inside(name).path for name in symbolic_links(c.copy.path)]
+            files = [f for f in files if not any(rwithin(f.copy.path, link) for link in links)]
+        return files
 
     def _check(self, f: CopiedFile, started: float, cancel: Cancel) -> tuple:
         copy_date = modified(f.copy.path) if f.copy.is_local else None
@@ -1365,6 +1482,11 @@ class TransferRow(QFrame):
             elif t.existing_differ:
                 s += (f"\n{fmt_count(len(t.existing_differ))} files were there already and are different, e.g. "
                       f"“{t.existing_differ[0]}”. They were left alone.")
+            if t.left_out:
+                n, one = len(t.left_out), t.left_out[0]
+                s += (f"\n“{one}” wasn’t copied: another file’s name looks the same, and this disk can’t have both." if n == 1
+                      else f"\n{fmt_count(n)} files weren’t copied, e.g. “{one}”: other files’ names look the same, and this "
+                      "disk can’t have both.")
             if t.not_verified:
                 s += f"\nNot verified: {t.not_verified}"
             return s

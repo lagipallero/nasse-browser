@@ -63,6 +63,9 @@ The features match the Mac version:
 - **Folder sizes:** right-click → Get Folder Size. The app remembers it and updates it after your transfers.
 - **Merge folders:** when a folder is already there, **Merge** copies only the missing files, and then checks that all of them
   are there. Nothing is replaced or deleted.
+- **Names with ä, ö, é…:** these can be stored in two ways that look the same, and most servers take them for different
+  names. Files are always copied into the folder that's there already, however its name is stored, and new names on the
+  server are written the standard way.
 - **Verify:** after copying a folder, the app checks that every file is there. With a Synology NAS it can also compare MD5
   checksums after each transfer (Settings → Compare & Verify; off by default).
 - **Compare & Verify…** (right-click): compares a file or folder with one on this computer, and copies what's missing or different,

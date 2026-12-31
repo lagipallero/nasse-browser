@@ -1006,7 +1006,7 @@ final class BrowserController: NSObject, ObservableObject {
         if merge {
             params["_config"] = ["IgnoreExisting": true]
             // rclone doesn't see what's behind symbolic links on this Mac, and would write through them.
-            let links = CopyCheck.symbolicLinkNames(in: dest).map(CopyCheck.filterRule)
+            let links = CopyCheck.symbolicLinkNames(in: dest).flatMap(Spelling.variants).map(CopyCheck.filterRule)
             if !links.isEmpty { params["_filter"] = ["ExcludeRule": links.flatMap { [$0, $0 + "/**"] }] }
         }
         TransferManager.shared.startJob(kind: .download, name: RemotePath.name(path), isFolder: true,
@@ -1021,18 +1021,33 @@ final class BrowserController: NSObject, ObservableObject {
     /// In read-only mode it asks before any upload, and only adds: existing items are never replaced.
     func upload(_ urls: [URL], to dirPath: String) {
         guard !urls.isEmpty else { return }
+        // From different folders on this Mac: one would replace the other.
+        var names: Set<String> = []
+        let first = urls.filter { names.insert($0.lastPathComponent).inserted }
+        guard first.count == urls.count else {
+            let left = urls.filter { !first.contains($0) }
+            let alert = NSAlert()
+            alert.messageText = "Some items have the same name"
+            alert.informativeText = "Only the first one of each name will be uploaded. These won’t:\n\n"
+                + left.prefix(6).map { "• " + ($0.path as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n")
+                + (left.count > 6 ? "\n• … and \(left.count - 6) more" : "")
+            alert.addButton(withTitle: "Upload the Others")
+            alert.addButton(withTitle: "Cancel")
+            Task { if await present(alert) == .alertFirstButtonReturn { upload(first, to: dirPath) } }
+            return
+        }
         Task {
             func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
-            let allowed: [String: UploadPlace]
+            let allowed: [Data: UploadPlace]
             if readOnly {
                 guard let new = await confirmReadOnlyUpload(urls.map(\.lastPathComponent), to: dirPath) else { return }
-                allowed = Dictionary(uniqueKeysWithValues: new.map { ($0, UploadPlace(name: $0)) })
+                allowed = Dictionary(new.map { (Spelling.id($0), UploadPlace(name: Spelling.new($0, among: new))) }, uniquingKeysWith: { a, _ in a })
             } else {
-                guard let a = await resolveConflicts(urls.map { ($0.lastPathComponent, isFolder($0)) }, in: dirPath, canMerge: true) else { return }
+                guard let a = await resolveConflicts(urls.map { ($0.lastPathComponent, isFolder($0)) }, in: dirPath, canMerge: true, standardNames: true) else { return }
                 allowed = a
             }
             for url in urls {
-                guard let place = allowed[url.lastPathComponent] else { continue }
+                guard let place = allowed[Spelling.id(url.lastPathComponent)] else { continue }
                 let isDir = isFolder(url)
                 let dest = RemotePath.join(dirPath, place.name)
                 let method: String
@@ -1065,7 +1080,7 @@ final class BrowserController: NSObject, ObservableObject {
         Task {
             guard let allowed = await resolveConflicts(items.map { (RemotePath.name($0.path), $0.isDir) }, in: dirPath, canMerge: copy) else { return }
             for item in items {
-                guard let place = allowed[RemotePath.name(item.path)] else { continue }
+                guard let place = allowed[Spelling.id(RemotePath.name(item.path))] else { continue }
                 moveOrCopy(path: item.path, isDir: item.isDir, to: RemotePath.join(dirPath, place.name), copy: copy, merge: place.merge)
             }
         }
@@ -1102,7 +1117,7 @@ final class BrowserController: NSObject, ObservableObject {
             outlineView.reloadItem(item)        // put the old name back in the list
             return
         }
-        let dest = RemotePath.join(RemotePath.parent(item.path), newName)
+        let dest = RemotePath.join(RemotePath.parent(item.path), Spelling.standard(newName))
         moveOrCopy(path: item.path, isDir: item.isDir, to: dest, copy: false)
     }
 
@@ -1168,7 +1183,7 @@ final class BrowserController: NSObject, ObservableObject {
     /// Read-only mode: asks before adding files. Items that already exist on the server are left out,
     /// so nothing is replaced. Returns the names to upload, or nil for none. Cancel is the default
     /// button, so pressing Return or Esc never writes.
-    private func confirmReadOnlyUpload(_ names: [String], to dirPath: String) async -> Set<String>? {
+    private func confirmReadOnlyUpload(_ names: [String], to dirPath: String) async -> [String]? {
         guard let client = app.client else { return nil }
         // Always ask the server: the list on screen may be out of date.
         let existing: Set<String>
@@ -1201,7 +1216,7 @@ final class BrowserController: NSObject, ObservableObject {
             + (skipped.isEmpty ? "" : "\n\nAlready there, so not uploaded:\n\n\(list(skipped))") + note
         alert.addButton(withTitle: "Cancel")                    // default (Return)
         alert.addButton(withTitle: "Upload")
-        return await present(alert) == .alertSecondButtonReturn ? Set(new) : nil
+        return await present(alert) == .alertSecondButtonReturn ? new : nil
     }
 
     private func folderLabel(_ dirPath: String) -> String {
@@ -1211,7 +1226,7 @@ final class BrowserController: NSObject, ObservableObject {
     // MARK: - Conflicts & alerts
 
     /// The names in a folder on the server, and whether they are folders.
-    private func existingItems(in dirPath: String) async -> [String: (name: String, isDir: Bool)] {
+    private func existingItems(in dirPath: String) async -> [String: [(name: String, isDir: Bool)]] {
         var found: [(name: String, isDir: Bool)] = []
         // Always ask the server: the list on screen may be out of date.
         if let client = app.client,
@@ -1221,7 +1236,7 @@ final class BrowserController: NSObject, ObservableObject {
         } else if let kids = findItem(dirPath)?.children {
             found = kids.map { ($0.name, $0.isDir) }
         }
-        return Dictionary(found.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        return Dictionary(grouping: found, by: \.name)      // (more than one, if names look the same)
     }
 
     /// What to do with an item that is copied into a folder on the server.
@@ -1234,17 +1249,30 @@ final class BrowserController: NSObject, ObservableObject {
     }
 
     /// Asks what to do with names that already exist. Returns the items to go ahead with, or nil to stop.
-    private func resolveConflicts(_ items: [(name: String, isDir: Bool)], in dirPath: String, canMerge: Bool) async -> [String: UploadPlace]? {
+    private func resolveConflicts(_ items: [(name: String, isDir: Bool)], in dirPath: String, canMerge: Bool,
+                                  standardNames: Bool = false) async -> [Data: UploadPlace]? {
         enum Choice { case merge, replace, skip, stop }
         let existing = await existingItems(in: dirPath)
-        let conflicts = items.filter { existing[$0.name] != nil }
-        var allowed: [String: UploadPlace] = [:]
-        for item in items where existing[item.name] == nil { allowed[item.name] = UploadPlace(name: item.name) }
+        var seen: Set<Data> = []
+        let items = items.filter { seen.insert(Spelling.id($0.name)).inserted }
+        func newName(_ name: String) -> String { standardNames ? Spelling.new(name, among: items.map(\.name)) : name }
+        /// What an item would replace.
+        func existingItem(_ item: (name: String, isDir: Bool)) -> (name: String, isDir: Bool)? {
+            let alike = existing[item.name] ?? [], new = newName(item.name)
+            let exact = alike.first { Spelling.same($0.name, new) }
+            // (If both ways of writing "ä" are copied at once, they stay two items.)
+            return exact ?? (items.filter { $0.name == item.name }.count > 1 ? nil : alike.first)
+        }
+        let conflicts = items.filter { existingItem($0) != nil }
+        var allowed: [Data: UploadPlace] = [:]
+        for item in items where existingItem(item) == nil {
+            allowed[Spelling.id(item.name)] = UploadPlace(name: newName(item.name))
+        }
         // (Separate, so that replacing all files doesn't replace folders that should be merged.)
         var forFolders: Choice?, forOthers: Choice?
         let folderName = dirPath.isEmpty ? "the server’s top folder" : "“\(RemotePath.name(dirPath))”"
         for item in conflicts {
-            let there = existing[item.name]!
+            let there = existingItem(item)!
             let merges = canMerge && item.isDir && there.isDir
             var choice = merges ? forFolders : forOthers
             if choice == nil {
@@ -1270,8 +1298,8 @@ final class BrowserController: NSObject, ObservableObject {
                 }
             }
             switch choice {
-            case .merge: allowed[item.name] = UploadPlace(name: there.name, merge: true)
-            case .replace: allowed[item.name] = UploadPlace(name: there.name)
+            case .merge: allowed[Spelling.id(item.name)] = UploadPlace(name: there.name, merge: true)
+            case .replace: allowed[Spelling.id(item.name)] = UploadPlace(name: there.name)
             case .skip: continue
             default: return nil
             }

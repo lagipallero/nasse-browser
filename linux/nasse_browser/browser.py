@@ -25,7 +25,7 @@ from .sharelinks import ShareLinks
 from .sharing import SynologySharing
 from .statuspopup import StatusPopup
 from .transfers import COPY, DOWNLOAD, MOVE, UPLOAD, TransferManager
-from .util import (CACHE_DIR, fmt_bytes, fmt_count, fmt_date, fmt_speed_fixed, nfc, rdisplay, rfs, rjoin, rname, rparent,
+from .util import (CACHE_DIR, fmt_bytes, fmt_count, fmt_date, fmt_speed_fixed, has_lookalike, new_name, nfc, rdisplay, rfs, rjoin, rname, rparent,
                    run_async, rwithin, tilde, unique_path, url_encode_path)
 
 EXPAND_LIMIT = 500
@@ -1140,9 +1140,22 @@ class BrowserWindow(QMainWindow):
             self.upload(paths, target.path)
 
     def upload(self, paths: list[str], dir_path: str) -> None:
-        local = [Path(p) for p in paths]
+        # Of items with the same name, from different folders, one would replace the other.
+        by_name = {p.name: p for p in map(Path, reversed(paths))}
+        local = [p for p in dict.fromkeys(map(Path, paths)) if by_name[p.name] == p]
         if not local:
             return
+        left = [p for p in map(Path, paths) if p not in local]
+        if left:
+            box = QMessageBox(QMessageBox.Warning, "Same names", "Some items have the same name.", parent=self)
+            box.setInformativeText("Only the first one of each name will be uploaded. These won’t:\n\n"
+                                   + "\n".join(f"• {tilde(p)}" for p in left[:6])
+                                   + (f"\n• … and {len(left) - 6} more" if len(left) > 6 else ""))
+            others = box.addButton("Upload the others", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec()
+            if box.clickedButton() is not others:
+                return
 
         def go(allowed: dict[str, tuple[str, bool]]):
             for p in local:
@@ -1170,7 +1183,7 @@ class BrowserWindow(QMainWindow):
         if self.read_only:
             self._confirm_read_only_upload([p.name for p in local], dir_path, go)
         else:
-            self._resolve_conflicts([(p.name, p.is_dir()) for p in local], dir_path, True, go)
+            self._resolve_conflicts([(p.name, p.is_dir()) for p in local], dir_path, True, go, upload=True)
 
     def transfer_remote(self, items: list[tuple[str, bool]], dir_path: str, copy: bool) -> None:
         """Server-side move/copy (drag & drop inside the browser)."""
@@ -1225,16 +1238,16 @@ class BrowserWindow(QMainWindow):
         if len(sel) == 1:
             self.tree.edit(sel[0])
 
-    def rename(self, node: Node, new_name: str) -> None:
+    def rename(self, node: Node, name: str) -> None:
         if not self._changes_allowed():
             return
-        if "/" in new_name or new_name in (".", ".."):
+        if "/" in name or name in (".", ".."):
             QMessageBox.warning(self, "Invalid name", "Names can’t contain “/”.")
             return
-        if any(c is not node and c.name == new_name for c in (node.parent.children if node.parent else []) or []):
-            QMessageBox.warning(self, "Name taken", f"The name “{new_name}” is already taken.")
+        if any(c is not node and nfc(c.name) == nfc(name) for c in (node.parent.children if node.parent else []) or []):
+            QMessageBox.warning(self, "Name taken", f"The name “{name}” is already taken.")
             return
-        self._move_or_copy(node.path, node.is_dir, rjoin(rparent(node.path), new_name), False)
+        self._move_or_copy(node.path, node.is_dir, rjoin(rparent(node.path), nfc(name)), False)
 
     def delete_selection(self) -> None:
         self.delete(self.top_level(self.selected()))
@@ -1413,14 +1426,15 @@ class BrowserWindow(QMainWindow):
             box.setDefaultButton(cancel)
             box.exec()
             if box.clickedButton() is upload:
-                proceed({n: (n, False) for n in new})
+                proceed({n: (new_name(n, new), False) for n in new})
 
         # Always ask the server: the list on screen may be out of date.
         run_async(lambda: {nfc(e.get("Name") or "") for e in
                            client.call("operations/list", {"fs": rfs(), "remote": dir_path}).get("list") or []},
                   ask, lambda e: self._error("Could not check what’s already in the folder", e))
 
-    def _resolve_conflicts(self, items: list[tuple[str, bool]], dir_path: str, can_merge: bool, proceed) -> None:
+    def _resolve_conflicts(self, items: list[tuple[str, bool]], dir_path: str, can_merge: bool, proceed,
+                           upload: bool = False) -> None:
         """Asks what to do with names that already exist, then calls proceed({name: (name there, merge)}) with the
         items to go ahead with. `items`: (name, is it a folder)."""
         client = self.conn.client
@@ -1428,8 +1442,21 @@ class BrowserWindow(QMainWindow):
             return
 
         def ask(entries: list[dict]) -> None:
-            self._ask_conflicts(items, {nfc(e["Name"]): (e["Name"], bool(e.get("IsDir"))) for e in entries if e.get("Name")},
-                                dir_path, can_merge, proceed)
+            names = [n for n, _ in items]
+            allowed, existing = {}, {}
+            for name in names:
+                # As it's written on the server: "ä" can be stored in two ways, and a folder with the other one would
+                # be a second folder. (If both ways are copied at once, they stay two items.)
+                new = new_name(name, names) if upload else name
+                alike = sorted((e for e in entries if nfc(e.get("Name") or "") == nfc(name)), key=lambda e: e["Name"] != nfc(name))
+                found = next((e for e in alike if e["Name"] == new), None)
+                if found is None and alike and not has_lookalike(name, names):
+                    found = alike[0]
+                if found:
+                    existing[name] = (found["Name"], bool(found.get("IsDir")))
+                else:
+                    allowed[name] = (new, False)
+            self._ask_conflicts(items, existing, allowed, dir_path, can_merge, proceed)
 
         def on_screen(_e) -> None:
             node = self.model.find(dir_path)
@@ -1439,17 +1466,14 @@ class BrowserWindow(QMainWindow):
         run_async(lambda: client.call("operations/list", {"fs": rfs(), "remote": dir_path}).get("list") or [],
                   ask, on_screen)
 
-    def _ask_conflicts(self, items: list[tuple[str, bool]], existing: dict[str, tuple[str, bool]], dir_path: str,
-                       can_merge: bool, proceed) -> None:
-        # (The name as it's written on the server: "ä" can be stored in two ways, and a folder with the other
-        # one would be a second folder.)
-        conflicts = [i for i in items if nfc(i[0]) in existing]
-        allowed = {name: (name, False) for name, _ in items if nfc(name) not in existing}
+    def _ask_conflicts(self, items: list[tuple[str, bool]], existing: dict[str, tuple[str, bool]],
+                       allowed: dict[str, tuple[str, bool]], dir_path: str, can_merge: bool, proceed) -> None:
+        conflicts = [i for i in items if i[0] in existing]
         # Separate, so that replacing all files doesn't replace folders that should be merged.
         for_all: dict[bool, str] = {}
         place = "the server’s top folder" if not dir_path else f"“{rname(dir_path)}”"
         for name, is_dir in conflicts:
-            there, there_is_dir = existing[nfc(name)]
+            there, there_is_dir = existing[name]
             merges = can_merge and is_dir and there_is_dir
             choice = for_all.get(merges)
             if choice is None:

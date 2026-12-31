@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -134,22 +135,64 @@ def filter_rule(name: str) -> str:
 
 # ---------------------------------------------------------------- lists
 
-def list_differences(params: dict, client: RcClient, stopped) -> tuple[list[str], list[str]]:
+def start_runs(client: RcClient, method: str, runs: list[tuple]) -> tuple[int | None, list[tuple[str, dict]]]:
+    """Starts several runs of rclone (see CopyPlan.runs()) as one job. They go one after the other, as each one copies
+    several files at a time. Returns the job, and what has to be started after it: older versions of rclone can't run
+    several, so there each run is a job. (All of those count together, in the group of the first call.)"""
+    if len(runs) == 1:
+        return client.call(method, {**runs[0][1], "_async": True}).get("jobid"), []
+    inputs = [] if method == "operations/check" else [
+        ("operations/mkdir", {"fs": p["dstFs"], "remote": ""}) for part, p in runs if part.is_new]
+    inputs += [(method, p) for _, p in runs]
+    try:
+        return client.call("job/batch", {"_async": True, "concurrency": 1,
+                                         "inputs": [{**p, "_path": m} for m, p in inputs]}).get("jobid"), []
+    except RcError as e:
+        if not e.not_found:
+            raise
+    group = f"nasse/{uuid.uuid4().hex}"
+    inputs = [(m, {**p, "_async": True, "_group": group}) for m, p in inputs]
+    return client.call(*inputs[0]).get("jobid"), inputs[1:]
+
+
+def finished_runs(client: RcClient, method: str, runs: list[tuple], stopped) -> list[dict]:
+    """Runs them, waits, and returns what each one answers. Those that failed have an "error"."""
+    def output(status: dict) -> dict:
+        out = status.get("output") or {}
+        return out if status.get("success") or out else {"error": status.get("error") or "rclone gave no answer."}
+
+    job, rest = start_runs(client, method, runs)
+    first = output(wait_for_job(client, job, stopped))
+    if len(runs) == 1:
+        return [first]
+    if "results" in first or not rest:
+        results = first.get("results") or []
+        if len(results) != len(runs):
+            raise RcError(tidy(first.get("error") or "The folders couldn’t be compared."))
+        return results
+    return [first] + [output(wait_for_job(client, client.call(*r).get("jobid"), stopped)) for r in rest]
+
+
+def list_differences(plan, params: dict, client: RcClient, stopped) -> tuple[list[str], list[str]]:
     """The files of a folder that aren't in the copy, and those that have another size there. rclone lists
     both sides itself, so names and filters work the same way as when it copies them."""
     p = {k: v for k, v in params.items() if k in ("srcFs", "dstFs", "_filter")}
-    p.update(dict.fromkeys(("_async", "oneWay", "missingOnDst", "differ", "error"), True), _config={"SizeOnly": True})
-    job = client.call("operations/check", p).get("jobid")
-    status = wait_for_job(client, job, stopped)
-    out = status.get("output") or {}
-    if status.get("success") and out.get("success"):
-        return [], []
-    result = out.get("status") or status.get("error") or ""
-    # If a folder couldn't be listed, its files count as missing too. Then the result tells the error
-    # instead of the number of differences.
-    if out.get("error") or not result.endswith("differences found"):
-        raise RcError(tidy(result) or "The folders couldn’t be compared.")
-    return out.get("missingOnDst") or [], out.get("differ") or []
+    p.update(dict.fromkeys(("oneWay", "missingOnDst", "differ", "error"), True), _config={"SizeOnly": True})
+    runs = plan.runs(p)
+    missing, differ = [], []
+    for (part, _), out in zip(runs, finished_runs(client, "operations/check", runs, stopped)):
+        if out.get("success"):
+            continue
+        # ("error" is a list of files, unless the whole run failed.)
+        failed = out.get("error")
+        result = out.get("status") or (failed if isinstance(failed, str) else "")
+        # If a folder couldn't be listed, its files count as missing too. Then the result tells the error
+        # instead of the number of differences.
+        if failed or not result.endswith("differences found"):
+            raise RcError(tidy(result) or "The folders couldn’t be compared.")
+        missing += [rjoin(part.source, n) for n in out.get("missingOnDst") or []]
+        differ += [rjoin(part.source, n) for n in out.get("differ") or []]
+    return missing, differ
 
 
 def wait_for_job(client: RcClient, job, stopped) -> dict:

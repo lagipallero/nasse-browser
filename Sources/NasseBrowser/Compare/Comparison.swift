@@ -302,15 +302,15 @@ final class Comparison: ObservableObject {
         // (The copies can have the same size and date as what they replace.)
         for key in plan.uploads + plan.downloads { known[key] = nil }
         var transfers: [Transfer] = []
-        if !plan.uploads.isEmpty { transfers += try copy(plan.uploads, toServer: true, local, report, quietly) }
-        if !plan.downloads.isEmpty { transfers += try copy(plan.downloads, toServer: false, local, report, quietly) }
+        if !plan.uploads.isEmpty { transfers.append(try copy(plan.uploads, toServer: true, local, report, quietly)) }
+        if !plan.downloads.isEmpty { transfers.append(try copy(plan.downloads, toServer: false, local, report, quietly)) }
         return transfers
     }
 
     private func makeFolders(_ plan: UpdatePlan, _ local: URL, _ report: Report, _ onServer: [String: Item]) async throws {
         for folder in plan.foldersOnServer {
             guard let client = AppModel.shared.client else { throw RcError(message: "Not connected to the server.") }
-            let new = Self.newPath(folder, Self.inside(local.path, report.onMac[folder]) ?? folder, in: path, onServer)
+            let new = Self.newPath(folder, Self.inside(local.path, report.onMac[folder]) ?? folder, in: path, onServer, toServer: true)
             _ = try await client.call("operations/mkdir", ["fs": RemotePath.rootFs, "remote": RemotePath.join(path, new)])
         }
         if !plan.foldersOnServer.isEmpty { BrowserController.shared.refreshAll() }
@@ -325,44 +325,38 @@ final class Comparison: ObservableObject {
     }
 
     /// Where an item is copied to, in the compared folder: into the folders as they're written there, or
-    /// there would be a second one that looks the same. What's new is written as in the source.
-    /// `there`: what the other side has, in the folder `root`.
-    private static func newPath(_ key: String, _ source: String, in root: String, _ there: [String: Item]) -> String {
+    /// there would be a second one that looks the same. `there`: what the other side has, in the folder `root`.
+    private static func newPath(_ key: String, _ source: String, in root: String, _ there: [String: Item], toServer: Bool) -> String {
         if key.isEmpty { return "" }
         if let path = inside(root, there[key]) { return path }
-        return RemotePath.join(newPath(RemotePath.parent(key), RemotePath.parent(source), in: root, there), RemotePath.name(source))
+        let name = RemotePath.name(source)
+        return RemotePath.join(newPath(RemotePath.parent(key), RemotePath.parent(source), in: root, there, toServer: toServer),
+                               toServer ? Spelling.standard(name) : name)
     }
 
-    /// Files that rclone can copy at once. It writes new files into folders named as in the source, so a folder
-    /// with an "ä" that's written differently on the other side has to be copied by itself, from one to the other.
-    struct Batch {
-        /// The two folders in the compared ones; usually "", the compared folders themselves.
-        var source = "", copy = ""
-        /// In those folders: keys, and the names as they're written on both sides.
-        var files: Set<String> = [], names: Set<Data> = []
-    }
+    typealias Side = (root: String, items: [String: Item])
 
-    static func batches(_ files: [String], from: (root: String, items: [String: Item]), to: (root: String, items: [String: Item])) -> [Batch] {
-        var out: [[Data]: Batch] = [:]
+    /// Files that rclone can copy at once: the names as they're written on both sides. A folder that's
+    /// written differently on the other side has to be copied by itself (see CopyPlan).
+    static func parts(_ files: [String], from: Side, to: Side, toServer: Bool) -> [(source: String, copy: String, names: Set<Data>)] {
+        var out: [[Data]: (source: String, copy: String, names: Set<Data>)] = [:]
         for key in files {
             let source = inside(from.root, from.items[key]) ?? key
-            let copy = newPath(key, source, in: to.root, to.items)
-            let a = source.split(separator: "/"), b = copy.split(separator: "/")
-            // The deepest folder that's written differently. (As bytes: for Swift, both ways of writing "ä" are equal.)
+            let copy = newPath(key, source, in: to.root, to.items, toServer: toServer)
+            let a = source.split(separator: "/").map(String.init), b = copy.split(separator: "/").map(String.init)
+            // The deepest folder that's written differently, and not just because new names are standard.
             var n = min(a.count, b.count) - 1
-            while n > 0, a[n - 1].utf8.elementsEqual(b[n - 1].utf8) { n -= 1 }
+            while n > 0, Spelling.same(toServer ? Spelling.standard(a[n - 1]) : a[n - 1], b[n - 1]) { n -= 1 }
             let folders = (a[..<n].joined(separator: "/"), b[..<n].joined(separator: "/"))
-            var batch = out[[Data(folders.0.utf8), Data(folders.1.utf8)]] ?? Batch(source: folders.0, copy: folders.1)
-            batch.files.insert(key.split(separator: "/").dropFirst(n).joined(separator: "/"))
+            let id = [Data(folders.0.utf8), Data(folders.1.utf8)]
             // A file that's written differently is only found with both names.
-            for path in [a, b] { batch.names.insert(Data(path[n...].joined(separator: "/").utf8)) }
-            out[[Data(folders.0.utf8), Data(folders.1.utf8)]] = batch
+            for path in [a, b] { out[id, default: (folders.0, folders.1, [])].names.insert(Data(path[n...].joined(separator: "/").utf8)) }
         }
-        return out.values.sorted { $0.copy < $1.copy }
+        return out.values.sorted { ($0.source.utf8.count, $0.source) > ($1.source.utf8.count, $1.source) }
     }
 
-    /// Copies as normal transfers, so they can be seen, stopped and resumed like any other.
-    private func copy(_ files: [String], toServer: Bool, _ local: URL, _ report: Report, _ quietly: Bool) throws -> [Transfer] {
+    /// Copies as a normal transfer, so it can be seen, stopped and resumed like any other.
+    private func copy(_ files: [String], toServer: Bool, _ local: URL, _ report: Report, _ quietly: Bool) throws -> Transfer {
         let manager = TransferManager.shared
         let mac = (local.path as NSString).abbreviatingWithTildeInPath
         // Files that differ can have the same size, and then rclone would skip them.
@@ -370,33 +364,31 @@ final class Comparison: ObservableObject {
         // (Also if it stops halfway.)
         let refresh: (Bool, String?) -> Void = { _, _ in BrowserController.shared.refreshAll() }
         guard isDir else {
-            if !toServer { return [manager.startFileDownload(remotePath: path, to: local, quietly: quietly)] }
-            return [manager.startJob(kind: .upload, name: name, isFolder: false, source: mac,
+            if !toServer { return manager.startFileDownload(remotePath: path, to: local, quietly: quietly) }
+            return manager.startJob(kind: .upload, name: name, isFolder: false, source: mac,
                                     destination: RemotePath.display(RemotePath.parent(path)), method: "operations/copyfile",
                                     params: ["srcFs": local.deletingLastPathComponent().path, "srcRemote": local.lastPathComponent,
                                              "dstFs": RemotePath.rootFs, "dstRemote": path, "_config": config],
-                                    copies: .init(original: .mac(local), copy: .server(path)), quietly: quietly, onFinish: refresh)]
+                                    copies: .init(original: .mac(local), copy: .server(path)), quietly: quietly, onFinish: refresh)
         }
-        let sides = (mac: (local.path, report.onMac), server: (path, report.onServer))
-        let batches = Self.batches(files, from: toServer ? sides.mac : sides.server, to: toServer ? sides.server : sides.mac)
-        return try batches.map { batch in
-            let folders = (mac: toServer ? batch.source : batch.copy, server: toServer ? batch.copy : batch.source)
-            let here = folders.mac.isEmpty ? local : local.appendingPathComponent(folders.mac)
-            let there = folders.server.isEmpty ? path : RemotePath.join(path, folders.server)
-            let places = (mac: Place.mac(here), server: Place.server(there))
-            // Exactly these files.
+        // Exactly these files.
+        let sides: (mac: Side, server: Side) = ((local.path, report.onMac), (path, report.onServer))
+        var plan = CopyPlan(standardNames: toServer)
+        plan.parts = try Self.parts(files, from: toServer ? sides.mac : sides.server, to: toServer ? sides.server : sides.mac, toServer: toServer).map { part in
             let list = FileManager.default.temporaryDirectory.appendingPathComponent("nasse-browser-files-\(UUID().uuidString).txt")
-            try Data(batch.names.joined(separator: Data("\n".utf8))).write(to: list)      // stays, for Resume; macOS removes it later
-            return manager.startJob(kind: toServer ? .upload : .download, name: batch.copy.isEmpty ? name : RemotePath.name(there), isFolder: true,
-                                    source: toServer ? places.mac.display : places.server.display,
-                                    destination: toServer ? RemotePath.display(RemotePath.parent(there)) : places.mac.display,
-                                    localURL: toServer ? nil : here, method: "sync/copy",
-                                    params: ["srcFs": toServer ? here.path : RemotePath.fs(there), "dstFs": toServer ? RemotePath.fs(there) : here.path,
-                                             "_config": config, "_filter": ["FilesFromRaw": [list.path]]],
-                                    copies: .init(original: toServer ? places.mac : places.server, copy: toServer ? places.server : places.mac,
-                                                  only: batch.files),
-                                    quietly: quietly, onFinish: toServer ? refresh : nil)
+            try Data(part.names.joined(separator: Data("\n".utf8))).write(to: list)      // stays, for Resume; macOS removes it later
+            return .init(source: part.source, copy: part.copy, list: list.path)
         }
+        let remote = RemotePath.fs(path)
+        let places = (mac: Place.mac(local), server: Place.server(path))
+        return manager.startJob(kind: toServer ? .upload : .download, name: name, isFolder: true,
+                                source: toServer ? mac : RemotePath.display(path),
+                                destination: toServer ? RemotePath.display(RemotePath.parent(path)) : mac,
+                                localURL: toServer ? nil : local, method: "sync/copy",
+                                params: ["srcFs": toServer ? local.path : remote, "dstFs": toServer ? remote : local.path, "_config": config],
+                                copies: .init(original: toServer ? places.mac : places.server, copy: toServer ? places.server : places.mac,
+                                              only: Set(files)),
+                                plan: plan, quietly: quietly, onFinish: toServer ? refresh : nil)
     }
 
     // MARK: Progress

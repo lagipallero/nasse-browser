@@ -15,6 +15,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import applog
 from .checks import (BOTH, LOCAL, OFFLINE, SERVER, UNAVAILABLE, UNKNOWN, Checksums, Copies, Place, Progress, local_copies)
 from .connection import Connection, describe
+from .copyplan import CopyPlan, Part
 from .dsm import Stopped
 from .rclone import RcError
 from .settings import Settings
@@ -545,10 +546,10 @@ class Comparison(QObject):
             if client is None:
                 raise RcError("Not connected to the server.")
             client.call("operations/mkdir", {"fs": rfs(), "remote": rjoin(self.path, self.new_path(
-                folder, self.inside(local, here.get(folder)) or folder, self.path, server))})
+                folder, self.inside(local, here.get(folder)) or folder, self.path, server, True))})
         for folder in plan.folders_on_local:
             os.makedirs(rjoin(local, self.new_path(
-                folder, self.inside(self.path, server.get(folder)) or folder, local, here)), exist_ok=True)
+                folder, self.inside(self.path, server.get(folder)) or folder, local, here, False)), exist_ok=True)
         if cancel.is_set():
             raise Stopped()
         # (The copies can have the same size and date as what they replace.)
@@ -561,34 +562,35 @@ class Comparison(QObject):
         return None if item is None else item.path[len(root) + 1:] if root else item.path
 
     @staticmethod
-    def new_path(key: str, source: str, root: str, there: dict[str, Item]) -> str:
+    def new_path(key: str, source: str, root: str, there: dict[str, Item], to_server: bool) -> str:
         """Where an item is copied to, in the compared folder: into the folders as they're written there, or there
-        would be a second one that looks the same. What's new is written as in the source.
+        would be a second one that looks the same. What's new is written as in the source, on the server in the
+        standard way.
         `there`: what the other side has, in the folder `root`."""
         if not key:
             return ""
         if key in there:
             return Comparison.inside(root, there[key])
-        return rjoin(Comparison.new_path(rparent(key), rparent(source), root, there), rname(source))
+        name = nfc(rname(source)) if to_server else rname(source)
+        return rjoin(Comparison.new_path(rparent(key), rparent(source), root, there, to_server), name)
 
     @staticmethod
-    def batches(files: list[str], source: tuple[str, dict[str, Item]],
-                dest: tuple[str, dict[str, Item]]) -> dict[tuple[str, str], tuple[set[str], set[str]]]:
-        """Files that rclone can copy at once, by the two folders in the compared ones (usually "", the compared
-        folders themselves): keys, and the names as they're written on both sides. rclone writes new files into
-        folders named as in the source, so a folder with an "ä" that's written differently on the other side has to
-        be copied by itself, from one to the other."""
-        out: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
+    def parts(files: list[str], source: tuple[str, dict[str, Item]], dest: tuple[str, dict[str, Item]],
+              to_server: bool) -> list[tuple[str, str, set[str]]]:
+        """Files that rclone can copy at once: the two folders in the compared ones (usually "", the compared folders
+        themselves), and the names as they're written on both sides. A folder that's written differently on the other
+        side has to be copied by itself (see CopyPlan)."""
+        out: dict[tuple[str, str], set[str]] = {}
         for key in files:
             path = Comparison.inside(source[0], source[1].get(key)) or key
-            a, b = path.split("/"), Comparison.new_path(key, path, *dest).split("/")
-            n = min(len(a), len(b)) - 1     # the deepest folder that's written differently
-            while n > 0 and a[n - 1] == b[n - 1]:
+            a, b = path.split("/"), Comparison.new_path(key, path, *dest, to_server).split("/")
+            # The deepest folder that's written differently, and not just because new names are standard.
+            n = min(len(a), len(b)) - 1
+            while n > 0 and (nfc(a[n - 1]) if to_server else a[n - 1]) == b[n - 1]:
                 n -= 1
-            keys, names = out.setdefault(("/".join(a[:n]), "/".join(b[:n])), (set(), set()))
-            keys.add("/".join(key.split("/")[n:]))
-            names |= {"/".join(a[n:]), "/".join(b[n:])}     # a file that's written differently is only found with both
-        return out
+            # (A file that's written differently is only found with both names.)
+            out.setdefault(("/".join(a[:n]), "/".join(b[:n])), set()).update(("/".join(a[n:]), "/".join(b[n:])))
+        return [(a, b, names) for (a, b), names in sorted(out.items(), key=lambda x: (len(x[0][0]), x[0]), reverse=True)]
 
     def _copy_all(self, plan: UpdatePlan, local: str, report: Report, quietly: bool) -> list[Transfer]:
         if plan.folders_on_server:
@@ -596,10 +598,10 @@ class Comparison(QObject):
         out = []
         for files, to_server in ((plan.uploads, True), (plan.downloads, False)):
             if files:
-                out.extend(self._copy(files, to_server, local, report, quietly))
+                out.append(self._copy(files, to_server, local, report, quietly))
         return out
 
-    def _copy(self, files: list[str], to_server: bool, local: str, report: Report, quietly: bool) -> list[Transfer]:
+    def _copy(self, files: list[str], to_server: bool, local: str, report: Report, quietly: bool) -> Transfer:
         """Copies as a normal transfer, so it can be seen, stopped and resumed like any other."""
         config = {"IgnoreTimes": True}      # files that differ can have the same size, and then rclone would skip them
 
@@ -609,31 +611,27 @@ class Comparison(QObject):
         if not self.is_dir:
             copies = local_copies(local, self.path, upload=to_server)
             if not to_server:
-                return [self.tm.start_file_download(self.path, Path(local), copies=copies, quietly=quietly)]
-            return [self.tm.start_job(
+                return self.tm.start_file_download(self.path, Path(local), copies=copies, quietly=quietly)
+            return self.tm.start_job(
                 UPLOAD, self.name, False, tilde(local), rdisplay(rparent(self.path)), "operations/copyfile",
                 {"srcFs": os.path.dirname(local), "srcRemote": os.path.basename(local), "dstFs": rfs(),
-                 "dstRemote": self.path, "_config": config}, on_finish=refresh, copies=copies, quietly=quietly)]
+                 "dstRemote": self.path, "_config": config}, on_finish=refresh, copies=copies, quietly=quietly)
         sides = (local, report.on_local), (self.path, report.on_server)
         LISTS.mkdir(parents=True, exist_ok=True, mode=0o700)
-        out = []
-        for (a, b), (keys, names) in sorted(self.batches(files, *(sides if to_server else sides[::-1])).items()):
-            in_local, in_server = (a, b) if to_server else (b, a)
-            here = rjoin(local, in_local) if in_local else local
-            there = rjoin(self.path, in_server) if in_server else self.path
+        plan = CopyPlan(parts=[], standard_names=to_server)
+        for a, b, names in self.parts(files, *(sides if to_server else sides[::-1]), to_server):
             listing = LISTS / f"{uuid.uuid4().hex}.txt"     # exactly these files; stays while the app runs, for Resume
             listing.write_text("\n".join(sorted(names)), encoding="utf-8")
-            source, dest = Place(LOCAL, here), Place(SERVER, there)
-            if not to_server:
-                source, dest = dest, source
-            out.append(self.tm.start_job(
-                UPLOAD if to_server else DOWNLOAD, rname(there) if b else self.name, True, source.display,
-                rdisplay(rparent(there)) if to_server else tilde(here), "sync/copy",
-                {"srcFs": here if to_server else rfs(there), "dstFs": rfs(there) if to_server else here,
-                 "_config": config, "_filter": {"FilesFromRaw": [str(listing)]}},
-                local_path=None if to_server else Path(here), on_finish=refresh if to_server else None,
-                copies=Copies(source, dest, frozenset(keys)), quietly=quietly))
-        return out
+            plan.parts.append(Part(a, b, list=str(listing)))
+        source, dest = Place(LOCAL, local), Place(SERVER, self.path)
+        if not to_server:
+            source, dest = dest, source
+        return self.tm.start_job(
+            UPLOAD if to_server else DOWNLOAD, self.name, True, source.display,
+            rdisplay(rparent(self.path)) if to_server else tilde(local), "sync/copy",
+            {"srcFs": local if to_server else rfs(self.path), "dstFs": rfs(self.path) if to_server else local, "_config": config},
+            local_path=None if to_server else Path(local), on_finish=refresh if to_server else None,
+            copies=Copies(source, dest, frozenset(files)), quietly=quietly, plan=plan)
 
     # ---------------------------------------------------------------- progress
 
